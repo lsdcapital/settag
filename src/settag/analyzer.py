@@ -7,7 +7,7 @@ import re
 import sys
 import tempfile
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -77,7 +77,11 @@ class EssentiaGenreAnalyzer:
         metadata_path = spec.path(model_dir, "classifier_metadata")
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         labels = metadata.get("classes")
-        if not isinstance(labels, list) or not all(isinstance(item, str) for item in labels):
+        if (
+            not isinstance(labels, list)
+            or not labels
+            or not all(isinstance(item, str) for item in labels)
+        ):
             raise AnalyzerError(f"Invalid classifier metadata: {metadata_path}")
         self.labels: list[str] = labels
 
@@ -147,12 +151,16 @@ class EssentiaGenreAnalyzer:
         output: dict[str, Any] = self._classifier_model(pool)
         raw = np.asarray(output[self.spec.classifier_output], dtype=float)
 
-        if raw.size % len(self.labels) != 0:
+        if raw.size == 0 or raw.size % len(self.labels) != 0:
             raise AnalyzerError(
                 f"Classifier returned {raw.size} values for {len(self.labels)} labels"
             )
+        if not np.isfinite(raw).all():
+            raise AnalyzerError("Classifier returned non-finite activation values")
 
         activations = raw.reshape(-1, len(self.labels)).mean(axis=0)
+        if not np.isfinite(activations).all():
+            raise AnalyzerError("Classifier returned non-finite mean activation values")
         return rank_predictions(self.labels, activations.tolist())
 
 
@@ -203,12 +211,15 @@ class EssentiaEffnetAnalyzer:
             metadata_path = spec.path(model_dir, "classifier_metadata")
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             source_labels = metadata.get("classes")
-            if not isinstance(source_labels, list) or not all(
-                isinstance(item, str) for item in source_labels
+            if (
+                not isinstance(source_labels, list)
+                or not source_labels
+                or not all(isinstance(item, str) for item in source_labels)
             ):
                 raise AnalyzerError(f"Invalid classifier metadata: {metadata_path}")
             labels = [readable_label(item) for item in source_labels]
-            outputs = metadata.get("schema", {}).get("outputs", [])
+            schema = metadata.get("schema")
+            outputs = schema.get("outputs", []) if isinstance(schema, dict) else []
             output_name = next(
                 (
                     item.get("name")
@@ -232,6 +243,7 @@ class EssentiaEffnetAnalyzer:
     def analyze_tasks(
         self, path: Path, tasks: Sequence[AnalysisTask] | None = None
     ) -> dict[AnalysisTask, list[Prediction]]:
+        self.embedding = None
         selected = _subset(self.tasks, tasks)
         if self._tensorflow_startup_pending:
             with _filter_tensorflow_startup_stderr():
@@ -261,11 +273,15 @@ class EssentiaEffnetAnalyzer:
         for task in tasks:
             model, labels, _ = self._heads[task]
             raw = np.asarray(model(embeddings), dtype=float)
-            if raw.size % len(labels) != 0:
+            if raw.size == 0 or raw.size % len(labels) != 0:
                 raise AnalyzerError(
                     f"{task} classifier returned {raw.size} values for {len(labels)} labels"
                 )
+            if not np.isfinite(raw).all():
+                raise AnalyzerError(f"{task} classifier returned non-finite activation values")
             activations = raw.reshape(-1, len(labels)).mean(axis=0)
+            if not np.isfinite(activations).all():
+                raise AnalyzerError(f"{task} classifier returned non-finite mean activation values")
             results[task] = rank_predictions(labels, activations.tolist())
         return results
 
@@ -332,6 +348,8 @@ class EssentiaTaskAnalyzer:
         self, path: Path, tasks: Sequence[AnalysisTask] | None = None
     ) -> dict[AnalysisTask, list[Prediction]]:
         """Run the requested tasks, or every loaded one; each file decodes its audio once."""
+        if self._effnet is not None:
+            self._effnet.embedding = None
         selected = _subset(self.tasks, tasks)
         genre = self._genre if "genre" in selected else None
         effnet_tasks = tuple(task for task in selected if task != "genre")
@@ -340,6 +358,9 @@ class EssentiaTaskAnalyzer:
                 with _filter_tensorflow_startup_stderr():
                     predictions = self._analyze_shared_audio(path, effnet_tasks)
                 self._tensorflow_startup_pending = False
+                genre._tensorflow_startup_pending = False
+                if self._effnet is not None:
+                    self._effnet._tensorflow_startup_pending = False
                 return predictions
             return self._analyze_shared_audio(path, effnet_tasks)
 
@@ -389,25 +410,38 @@ def _subset(
 @contextmanager
 def _filter_tensorflow_startup_stderr() -> Generator[None]:
     """Remove known harmless TensorFlow startup lines from native stderr."""
-    sys.stderr.flush()
-    saved_stderr = os.dup(2)
+    if sys.stderr is not None:
+        with suppress(OSError):
+            sys.stderr.flush()
+    try:
+        saved_stderr = os.dup(2)
+    except OSError:
+        yield
+        return
     try:
         with tempfile.TemporaryFile() as captured:
             os.dup2(captured.fileno(), 2)
             try:
                 yield
             finally:
-                sys.stderr.flush()
-                os.dup2(saved_stderr, 2)
-                captured.seek(0)
-                output = captured.read()
-                for pattern in _TENSORFLOW_STARTUP_NOISE:
-                    output = pattern.sub(b"", output)
-                while output:
-                    written = os.write(saved_stderr, output)
-                    output = output[written:]
+                if sys.stderr is not None:
+                    with suppress(OSError):
+                        sys.stderr.flush()
+                with suppress(OSError):
+                    os.dup2(saved_stderr, 2)
+                with suppress(OSError):
+                    captured.seek(0)
+                    output = captured.read(1024 * 1024)
+                    for pattern in _TENSORFLOW_STARTUP_NOISE:
+                        output = pattern.sub(b"", output)
+                    while output:
+                        written = os.write(saved_stderr, output)
+                        if written <= 0:
+                            break
+                        output = output[written:]
     finally:
-        os.close(saved_stderr)
+        with suppress(OSError):
+            os.close(saved_stderr)
 
 
 def _package_version(name: str) -> str:

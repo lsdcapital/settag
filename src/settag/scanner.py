@@ -28,6 +28,26 @@ SUPPORTED_EXTENSIONS = frozenset(
 )
 
 
+SKIPPED_DIRECTORIES = frozenset({".Trashes", ".Spotlight-V100"})
+
+
+def _skip_entry(candidate: Path, root: Path) -> bool:
+    try:
+        rel_parts = candidate.relative_to(root).parts[:-1]
+    except ValueError:
+        rel_parts = ()
+    if any(part in SKIPPED_DIRECTORIES for part in rel_parts):
+        return True
+    try:
+        target = candidate.resolve()
+    except OSError:
+        return True
+    for check in (candidate, target):
+        if WRITE_TEMPORARY_MARKER in check.name or check.name.startswith("._"):
+            return True
+    return target.suffix.lower() not in SUPPORTED_EXTENSIONS or not _is_file(target)
+
+
 def scan_audio(path: Path) -> list[Path]:
     resolved = path.expanduser().resolve()
     if not resolved.exists():
@@ -46,18 +66,12 @@ def scan_audio(path: Path) -> list[Path]:
 
     # A set, because two symlinks to one file resolve to the same track, and queueing it
     # twice makes the second planned write stale the moment the first lands.
-    return sorted(
-        {
-            candidate.resolve()
-            for candidate in resolved.rglob("*")
-            if candidate.suffix.lower() in SUPPORTED_EXTENSIONS
-            and WRITE_TEMPORARY_MARKER not in candidate.name
-            # AppleDouble files macOS leaves on FAT and exFAT USB drives: `._track.mp3`
-            # holds Finder metadata, not audio, and would fail every run.
-            and not candidate.name.startswith("._")
-            and _is_file(candidate)
-        }
-    )
+    found: set[Path] = set()
+    for candidate in resolved.rglob("*"):
+        if _skip_entry(candidate, resolved):
+            continue
+        found.add(candidate.resolve())
+    return sorted(found)
 
 
 def _is_file(path: Path) -> bool:

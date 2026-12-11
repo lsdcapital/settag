@@ -5,15 +5,20 @@ import os
 import sqlite3
 import sys
 from collections import Counter
-from collections.abc import Mapping, Sequence
-from contextlib import closing
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 from settag import __version__
-from settag.freshness import EnrichmentState, current_catalog_evidence, enrichment_record
+from settag.freshness import (
+    EnrichmentState,
+    catalog_evidence,
+    current_catalog_evidence,
+    enrichment_record,
+)
 from settag.hashing import sha256_audio, sha256_file, sha256_json
 from settag.plans import (
     PlanError,
@@ -23,7 +28,13 @@ from settag.plans import (
     planned_write_record,
 )
 from settag.records import ProvenanceStatus, orphaned_tasks, read_task_provenance_status
-from settag.tags import owned_tag_store, read_task_provenance, track_identity_sha256
+from settag.tags import (
+    OWNED_DESCRIPTIONS,
+    UnsupportedTagFormatError,
+    owned_tag_store,
+    read_task_provenance,
+    track_identity_sha256,
+)
 from settag.tasks import AnalysisTask, checked_expected_models
 
 STATE_SCHEMA_VERSION = 3
@@ -91,10 +102,10 @@ def default_state_db() -> Path:
         base = Path.home() / "Library" / "Application Support"
     elif os.name == "nt":
         configured = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
-        base = Path(configured) if configured else Path.home() / "AppData" / "Local"
+        base = Path(configured).expanduser() if configured else Path.home() / "AppData" / "Local"
     else:
         configured = os.environ.get("XDG_DATA_HOME")
-        base = Path(configured) if configured else Path.home() / ".local" / "share"
+        base = Path(configured).expanduser() if configured else Path.home() / ".local" / "share"
     return (base / "settag" / "state.sqlite3").resolve()
 
 
@@ -142,7 +153,7 @@ class WorkbenchStore:
         catalog = legacy.get("catalog") if legacy else None
         if not isinstance(catalog, dict) or catalog.get("identity_sha256") != identity_sha256:
             legacy = None
-        with closing(self._connect()) as connection, connection:
+        with self._write_transaction() as connection:
             if (
                 legacy is None
                 and connection.execute("SELECT 1 FROM enrichment_history LIMIT 1").fetchone()
@@ -186,7 +197,7 @@ class WorkbenchStore:
 
     def save_enrichment(self, path: Path, identity_sha256: str, state: EnrichmentState) -> None:
         """Persist an observation independently of whether file tags are ever written."""
-        with closing(self._connect()) as connection, connection:
+        with self._write_transaction() as connection:
             audio = self._enrichment_audio(connection, path)
             self._put_enrichment(connection, audio, identity_sha256, state)
 
@@ -194,21 +205,27 @@ class WorkbenchStore:
         """Rescue history from old working plans before an obsolete plan is dropped."""
         if plan.enrichment is None:
             return
-        identity = track_identity_sha256(owned_tag_store(plan.path))
+        try:
+            identity = track_identity_sha256(owned_tag_store(plan.path))
+        except (OSError, UnsupportedTagFormatError):
+            return
         catalog = plan.enrichment.get("catalog")
         if not isinstance(catalog, dict) or catalog.get("identity_sha256") != identity:
             return
-        with closing(self._connect()) as connection, connection:
-            audio = self._enrichment_audio(connection, plan.path)
-            connection.execute(
-                "INSERT OR IGNORE INTO enrichment_history VALUES (?, ?, ?, ?)",
-                (
-                    audio,
-                    identity,
-                    json.dumps(plan.enrichment),
-                    json.dumps(plan.desired.get("SETTAG_BEATPORT")),
-                ),
-            )
+        try:
+            with self._write_transaction() as connection:
+                audio = self._enrichment_audio(connection, plan.path)
+                connection.execute(
+                    "INSERT OR IGNORE INTO enrichment_history VALUES (?, ?, ?, ?)",
+                    (
+                        audio,
+                        identity,
+                        json.dumps(plan.enrichment),
+                        json.dumps(plan.desired.get("SETTAG_BEATPORT")),
+                    ),
+                )
+        except (OSError, WorkbenchError):
+            return
 
     def save(self, plan: PlannedWrite) -> None:
         record = planned_write_record(plan)
@@ -263,7 +280,7 @@ class WorkbenchStore:
         """
         resolved = path.expanduser().resolve()
         stat = resolved.stat()
-        with closing(self._connect()) as connection, connection:
+        with self._write_transaction() as connection:
             previous = self._audio_failure(connection, resolved, setup_sha256)
             connection.execute(
                 "INSERT OR REPLACE INTO audio_failures VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -280,14 +297,14 @@ class WorkbenchStore:
         return previous
 
     def audio_attempt_failed(self, path: Path, error: str) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self._write_transaction() as connection:
             connection.execute(
                 "UPDATE audio_failures SET error = ? WHERE path = ?",
                 (error, str(path.expanduser().resolve())),
             )
 
     def audio_attempt_succeeded(self, path: Path) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self._write_transaction() as connection:
             connection.execute(
                 "DELETE FROM audio_failures WHERE path = ?", (str(path.expanduser().resolve()),)
             )
@@ -299,8 +316,12 @@ class WorkbenchStore:
             self.audio_attempt_succeeded(path)
             return
         resolved = path.expanduser().resolve()
-        stat = resolved.stat()
-        with closing(self._connect()) as connection, connection:
+        try:
+            stat = resolved.stat()
+        except OSError:
+            self.audio_attempt_succeeded(path)
+            return
+        with self._write_transaction() as connection:
             connection.execute(
                 "INSERT OR REPLACE INTO audio_failures VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
@@ -370,12 +391,11 @@ class WorkbenchStore:
 
         Returns the ``{old: new}`` paths that moved, so callers can say so.
         """
-        rows = self._identity_rows()
+        rows, claimed = self._identity_rows()
         orphans = [row for row in rows if not Path(row["path"]).is_file()]
         if not orphans:
             return {}
 
-        claimed = {Path(row["path"]) for row in rows}
         candidates = [
             resolved
             for path in paths
@@ -397,10 +417,14 @@ class WorkbenchStore:
         # side can be detected and skipped rather than resolved by luck.
         pairs: list[tuple[str, Path]] = []
         for candidate in candidates:
+            try:
+                candidate_size = candidate.stat().st_size
+            except OSError:
+                continue
             possible = {
                 row["path"]: row
                 for row in (
-                    *by_size.get(candidate.stat().st_size, ()),
+                    *by_size.get(candidate_size, ()),
                     *by_parent.get(candidate.parent, ()),
                     *by_name.get(candidate.name, ()),
                 )
@@ -408,15 +432,18 @@ class WorkbenchStore:
             if not possible:
                 continue
             digests: dict[str, str] = {}
-            for row in possible.values():
-                kind = "audio" if row["audio_sha256"] else "file"
-                if kind not in digests:
-                    digests[kind] = (
-                        sha256_audio(candidate) if kind == "audio" else sha256_file(candidate)
-                    )
-                expected = row["audio_sha256"] or row["source_sha256"]
-                if digests[kind] == expected:
-                    pairs.append((str(row["path"]), candidate))
+            try:
+                for row in possible.values():
+                    kind = "audio" if row["audio_sha256"] else "file"
+                    if kind not in digests:
+                        digests[kind] = (
+                            sha256_audio(candidate) if kind == "audio" else sha256_file(candidate)
+                        )
+                    expected = row["audio_sha256"] or row["source_sha256"]
+                    if digests[kind] == expected:
+                        pairs.append((str(row["path"]), candidate))
+            except OSError:
+                continue
 
         orphan_counts = Counter(old for old, _ in pairs)
         candidate_counts = Counter(new for _, new in pairs)
@@ -429,19 +456,23 @@ class WorkbenchStore:
             self._rekey(moved)
         return moved
 
-    def _identity_rows(self) -> list[dict[str, Any]]:
+    def _identity_rows(self) -> tuple[list[dict[str, Any]], set[Path]]:
         """Read each row's identity, backfilling from plan_json for schema 1 rows."""
         rows: list[dict[str, Any]] = []
+        claimed: set[Path] = set()
         with closing(self._connect()) as connection:
             for row in connection.execute(
                 "SELECT path, plan_json, audio_sha256, source_size FROM workbench_plans"
             ):
+                row_path = str(row["path"])
+                claimed.add(Path(row_path))
                 audio = row["audio_sha256"]
                 size = row["source_size"]
                 source_sha256 = None
                 if audio is None or size is None:
                     try:
-                        source = json.loads(str(row["plan_json"])).get("source", {})
+                        parsed = json.loads(str(row["plan_json"]))
+                        source = parsed.get("source", {}) if isinstance(parsed, dict) else None
                     except (json.JSONDecodeError, AttributeError):
                         continue
                     if not isinstance(source, dict):
@@ -449,17 +480,17 @@ class WorkbenchStore:
                     audio = audio or source.get("audio_sha256")
                     size = size if size is not None else source.get("size")
                     source_sha256 = source.get("sha256")
-                if not isinstance(size, int):
+                if isinstance(size, bool) or not isinstance(size, int):
                     continue
                 rows.append(
                     {
-                        "path": str(row["path"]),
+                        "path": row_path,
                         "audio_sha256": audio if isinstance(audio, str) else None,
                         "source_sha256": source_sha256 if isinstance(source_sha256, str) else None,
                         "source_size": size,
                     }
                 )
-        return rows
+        return rows, claimed
 
     def _rekey(self, moved: Mapping[Path, Path]) -> None:
         """Point rows at their new paths, keeping the embedded path in step.
@@ -468,8 +499,15 @@ class WorkbenchStore:
         both have to move together or the relocation destroys the row it just
         rescued.
         """
-        with closing(self._connect()) as connection, connection:
+        with self._write_transaction() as connection:
             for old, new in moved.items():
+                if (
+                    connection.execute(
+                        "SELECT 1 FROM workbench_plans WHERE path = ?", (str(new),)
+                    ).fetchone()
+                    is not None
+                ):
+                    continue
                 row = connection.execute(
                     "SELECT plan_json FROM workbench_plans WHERE path = ?", (str(old),)
                 ).fetchone()
@@ -478,6 +516,8 @@ class WorkbenchStore:
                 try:
                     record = json.loads(str(row["plan_json"]))
                 except json.JSONDecodeError:
+                    continue
+                if not isinstance(record, dict):
                     continue
                 record["path"] = str(new)
                 connection.execute(
@@ -554,10 +594,31 @@ class WorkbenchStore:
         self.delete(unreadable)
         return entries
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _write_transaction(self) -> Generator[sqlite3.Connection, None, None]:
+        connection = self._connect(isolation_level=None)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield connection
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+            else:
+                connection.execute("COMMIT")
+        except (OSError, sqlite3.Error) as error:
+            raise WorkbenchError(
+                f"Could not update SetTag workbench database {self.path}: {error}"
+            ) from error
+        finally:
+            connection.close()
+
+    def _connect(
+        self, *, isolation_level: Literal["DEFERRED", "EXCLUSIVE", "IMMEDIATE"] | None = "DEFERRED"
+    ) -> sqlite3.Connection:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            connection = sqlite3.connect(self.path, timeout=10)
+            connection = sqlite3.connect(self.path, timeout=10, isolation_level=isolation_level)
             connection.row_factory = sqlite3.Row
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
             if version > STATE_SCHEMA_VERSION:
@@ -566,52 +627,66 @@ class WorkbenchStore:
                     f"Workbench database schema {version} is newer than "
                     f"this SetTag supports ({STATE_SCHEMA_VERSION}): {self.path}"
                 )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS workbench_plans (
-                    path TEXT PRIMARY KEY,
-                    plan_json TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
-            # Schema 2 lifted the identity columns out of plan_json so a moved
-            # file can be found without decoding every row. Added rather than
-            # rebuilt: the existing rows are analyses the user paid for, and
-            # they backfill themselves as each track is next saved.
-            columns = {
-                str(row["name"]) for row in connection.execute("PRAGMA table_info(workbench_plans)")
+            existing_tables = {
+                str(row[0])
+                for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
             }
-            if "audio_sha256" not in columns:
-                connection.execute("ALTER TABLE workbench_plans ADD COLUMN audio_sha256 TEXT")
-            if "source_size" not in columns:
-                connection.execute("ALTER TABLE workbench_plans ADD COLUMN source_size INTEGER")
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS workbench_plans_audio ON workbench_plans(audio_sha256)"
-            )
-            connection.execute(
-                "CREATE TABLE IF NOT EXISTS enrichment_history ("
-                "audio_sha256 TEXT NOT NULL, identity_sha256 TEXT NOT NULL, "
-                "record_json TEXT NOT NULL, evidence_json TEXT NOT NULL, "
-                "PRIMARY KEY (audio_sha256, identity_sha256))"
-            )
-            connection.execute(
-                "CREATE TABLE IF NOT EXISTS enrichment_files ("
-                "path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, "
-                "audio_sha256 TEXT NOT NULL)"
-            )
-            # Added without a schema bump: a SetTag that predates the table never reads
-            # it, so an older build can still open this database after a downgrade.
-            # Path and stat key it, so a moved or edited file simply gets a fresh try.
-            connection.execute(
-                "CREATE TABLE IF NOT EXISTS audio_failures ("
-                "path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, "
-                "setup_sha256 TEXT NOT NULL, error TEXT NOT NULL, attempts INTEGER NOT NULL, "
-                "failed_at TEXT NOT NULL)"
-            )
-            if version < STATE_SCHEMA_VERSION:
-                connection.execute(f"PRAGMA user_version = {STATE_SCHEMA_VERSION}")
-            connection.commit()
+            has_all_tables = version == STATE_SCHEMA_VERSION and {
+                "workbench_plans",
+                "enrichment_history",
+                "enrichment_files",
+                "audio_failures",
+            }.issubset(existing_tables)
+            if not has_all_tables:
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS workbench_plans (
+                        path TEXT PRIMARY KEY,
+                        plan_json TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                # Schema 2 lifted the identity columns out of plan_json so a moved
+                # file can be found without decoding every row. Added rather than
+                # rebuilt: the existing rows are analyses the user paid for, and
+                # they backfill themselves as each track is next saved.
+                columns = {
+                    str(row["name"])
+                    for row in connection.execute("PRAGMA table_info(workbench_plans)")
+                }
+                if "audio_sha256" not in columns:
+                    connection.execute("ALTER TABLE workbench_plans ADD COLUMN audio_sha256 TEXT")
+                if "source_size" not in columns:
+                    connection.execute("ALTER TABLE workbench_plans ADD COLUMN source_size INTEGER")
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS workbench_plans_audio "
+                    "ON workbench_plans(audio_sha256)"
+                )
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS enrichment_history ("
+                    "audio_sha256 TEXT NOT NULL, identity_sha256 TEXT NOT NULL, "
+                    "record_json TEXT NOT NULL, evidence_json TEXT NOT NULL, "
+                    "PRIMARY KEY (audio_sha256, identity_sha256))"
+                )
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS enrichment_files ("
+                    "path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, "
+                    "audio_sha256 TEXT NOT NULL)"
+                )
+                # Added without a schema bump: a SetTag that predates the table never reads
+                # it, so an older build can still open this database after a downgrade.
+                # Path and stat key it, so a moved or edited file simply gets a fresh try.
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS audio_failures ("
+                    "path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, "
+                    "setup_sha256 TEXT NOT NULL, error TEXT NOT NULL, attempts INTEGER NOT NULL, "
+                    "failed_at TEXT NOT NULL)"
+                )
+                if version < STATE_SCHEMA_VERSION:
+                    connection.execute(f"PRAGMA user_version = {STATE_SCHEMA_VERSION}")
+                if isolation_level is not None:
+                    connection.commit()
             return connection
         except (OSError, sqlite3.Error) as error:
             raise WorkbenchError(
@@ -634,16 +709,24 @@ class WorkbenchStore:
         # retain their original, preflight-verified write semantics.
         legacy = enrichment_record(plan.desired) if plan.enrichment is None else None
         if legacy is not None and path.is_file():
-            store = owned_tag_store(path)
-            desired = {**plan.desired, "SETTAG_ENRICHMENT": store.read_value("SETTAG_ENRICHMENT")}
-            plan = replace(
-                plan,
-                desired=desired,
-                enrichment=legacy,
-                owned_changes=tuple(
-                    friendly_change(change) for change in store.plan(desired).changes
-                ),
-            )
+            try:
+                store = owned_tag_store(path)
+                desired = {
+                    **plan.desired,
+                    "SETTAG_ENRICHMENT": store.read_value("SETTAG_ENRICHMENT"),
+                }
+                plan = replace(
+                    plan,
+                    desired=desired,
+                    enrichment=legacy,
+                    owned_changes=tuple(
+                        friendly_change(change) for change in store.plan(desired).changes
+                    ),
+                )
+            except (OSError, UnsupportedTagFormatError) as error:
+                raise WorkbenchError(
+                    f"Could not migrate cached analysis for {path}: {error}"
+                ) from error
         return plan
 
 
@@ -667,21 +750,40 @@ def _classify(
     # Size and mtime are the cheap prefilter, not the verdict. Any tag write moves
     # both without touching a sample, so confirm against the audio before
     # discarding an analysis that is still perfectly good.
-    stat = plan.path.stat()
-    if (
-        stat.st_size != plan.source_size or stat.st_mtime_ns != plan.source_mtime_ns
-    ) and _audio_differs(plan):
-        return WorkbenchEntry(plan, "stale", "source file changed")
+    try:
+        stat = plan.path.stat()
+    except OSError:
+        return WorkbenchEntry(plan, "stale", "source file is missing")
+    stat_changed = stat.st_size != plan.source_size or stat.st_mtime_ns != plan.source_mtime_ns
+    if stat_changed:
+        try:
+            if _audio_differs(plan):
+                return WorkbenchEntry(plan, "stale", "source file changed")
+        except OSError:
+            return WorkbenchEntry(plan, "stale", "source file is missing")
 
     record = enrichment_record(plan.evidence_view)
     catalog = record.get("catalog") if record else None
-    if (
-        (stat.st_size != plan.source_size or stat.st_mtime_ns != plan.source_mtime_ns)
-        and isinstance(catalog, dict)
-        and catalog.get("identity_sha256")
-        and catalog["identity_sha256"] != track_identity_sha256(owned_tag_store(plan.path))
-    ):
-        return WorkbenchEntry(plan, "stale", "catalog track identity changed")
+    if stat_changed:
+        try:
+            store = owned_tag_store(plan.path)
+        except (OSError, UnsupportedTagFormatError):
+            return WorkbenchEntry(plan, "stale", "source metadata could not be read")
+        if (
+            isinstance(catalog, dict)
+            and catalog.get("identity_sha256")
+            and catalog["identity_sha256"] != track_identity_sha256(store)
+        ):
+            return WorkbenchEntry(plan, "stale", "catalog track identity changed")
+        if plan.source_owned_sha256 is not None:
+            current_owned = {
+                description: store.read_value(description) for description in OWNED_DESCRIPTIONS
+            }
+            if (
+                sha256_json(current_owned) != plan.source_owned_sha256
+                and current_owned != plan.desired
+            ):
+                return WorkbenchEntry(plan, "stale", "SetTag metadata changed")
 
     # Checked before the per-task comparison below, which only sees configured tasks and
     # would pass a plan that still writes labels it cannot attribute.
@@ -696,7 +798,11 @@ def _classify(
     ):
         # Partial enrichment preserves old audio without claiming it is current.
         return WorkbenchEntry(plan, "ready")
-    if plan.desired.get("SETTAG_BEATPORT") and not provenance:
+    if (
+        plan.desired.get("SETTAG_PROVENANCE") is None
+        and catalog_evidence(plan.desired) is not None
+        and not provenance
+    ):
         return WorkbenchEntry(plan, "ready")
     for task, expected_model_id in expected_model_ids.items():
         reading = read_task_provenance_status(

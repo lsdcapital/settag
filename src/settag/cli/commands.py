@@ -101,11 +101,11 @@ def _normalize_argv(argv: Sequence[str] | None) -> list[str]:
     """Expand the ``settag PATH [options]`` shortcut to ``settag run PATH [options]``.
 
     Options may come before the path (``settag --no-tui ~/Music``), so the shortcut
-    applies whenever no command appears anywhere, not only when the first word is not
-    an option. With no path at all (``settag --version``) the arguments are untouched.
+    applies whenever the first token is not a subcommand and a positional argument
+    is present. With no path at all (``settag --version``) the arguments are untouched.
     """
     values = list(sys.argv[1:] if argv is None else argv)
-    if any(value in COMMANDS for value in values):
+    if values and values[0] in COMMANDS:
         return values
     if any(not value.startswith("-") for value in values):
         return ["run", *values]
@@ -378,6 +378,19 @@ def _run_analyze(args: argparse.Namespace) -> int:
 
     try:
         paths = scan_audio(args.path)
+    except Exception as error:
+        print(str(error), file=sys.stderr)
+        return 2
+
+    if not paths:
+        print("No supported audio files found.", file=sys.stderr)
+        return 0
+
+    if any(path in paths for path in destinations):
+        print("settag: output must not overwrite a source audio file", file=sys.stderr)
+        return 2
+
+    try:
         model_dir = args.model_dir.expanduser().resolve()
         analyzer = (
             EssentiaGenreAnalyzer(model_dir, sample=args.genre_sample)
@@ -391,14 +404,6 @@ def _run_analyze(args: argparse.Namespace) -> int:
         )
     except Exception as error:
         print(str(error), file=sys.stderr)
-        return 2
-
-    if not paths:
-        print("No supported audio files found.", file=sys.stderr)
-        return 0
-
-    if any(path in paths for path in destinations):
-        print("settag: output must not overwrite a source audio file", file=sys.stderr)
         return 2
 
     failures = 0
@@ -555,13 +560,12 @@ def _run_apply(args: argparse.Namespace) -> int:
         if not _prompt_for_batch_apply(write_count):
             print("Cancelled; nothing written.", file=sys.stderr)
             return 0
-
-    try:
-        prepared = preflight_plan(planned)
-    except (OSError, RuntimeError, ValueError) as error:
-        print(f"Plan became stale before writing: {error}", file=sys.stderr)
-        print("No files were written.", file=sys.stderr)
-        return 2
+        try:
+            prepared = preflight_plan(planned)
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"Plan became stale before writing: {error}", file=sys.stderr)
+            print("No files were written.", file=sys.stderr)
+            return 2
 
     return _write_prepared(prepared, write_count, journal=_journal_db(args))
 
@@ -624,7 +628,7 @@ def _run_undo(args: argparse.Namespace) -> int:
 
     if not preflight.restorable:
         print("Nothing can be restored from this batch.", file=sys.stderr)
-        if preflight.blocked and not args.force:
+        if any(item.reason != "file is missing" for item in preflight.blocked) and not args.force:
             print("Restore anyway with --force.", file=sys.stderr)
         return 1
 

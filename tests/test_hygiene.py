@@ -351,3 +351,11 @@ def test_duplicate_scan_reports_no_quality_notes(tmp_path: Path) -> None:
         output.writeframes(b"\0\0" * 22_050)
     batch = inspect_hygiene_paths((path,), scan="duplicates")
     assert batch.tracks[0].quality_notes == ()
+
+
+def test_emails_with_subdomains_or_hyphens_are_not_flagged_as_web_addresses() -> None:
+    for email in ("booking@sub.artist.com", "promo@my-label.com"):
+        tag = HygieneTag(
+            field="VORBIS:COMMENT", label="COMMENT", category="comment", values=(email,)
+        )
+        assert hygiene_finding(tag) is None

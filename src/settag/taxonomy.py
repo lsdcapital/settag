@@ -49,4 +49,6 @@ def readable_label(label: str) -> str:
         return DISPLAY_ALIASES[cleaned]
     value = cleaned.replace("_", " ").replace("-", " ")
     value = re.sub(r"\s+", " ", value).strip()
+    if not value:
+        raise ValueError("labels cannot be empty")
     return value.title()

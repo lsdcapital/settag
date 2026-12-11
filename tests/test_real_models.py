@@ -26,13 +26,7 @@ from settag.workflow import analyze_paths
 
 MODEL_DIR = default_model_dir()
 
-pytestmark = [
-    pytest.mark.models,
-    pytest.mark.skipif(
-        bool(missing_task_files(MODEL_DIR, ("genre",))),
-        reason=f"genre models are not installed in {MODEL_DIR}",
-    ),
-]
+pytestmark = [pytest.mark.models]
 
 
 def _tone(path: Path, seconds: float, *, rate: int = 44100) -> None:
@@ -48,6 +42,8 @@ def _tone(path: Path, seconds: float, *, rate: int = 44100) -> None:
 
 @pytest.fixture(scope="module")
 def analyzer() -> EssentiaGenreAnalyzer:
+    if missing_task_files(MODEL_DIR, ("genre",)):
+        pytest.skip(f"genre models are not installed in {MODEL_DIR}")
     return EssentiaGenreAnalyzer(MODEL_DIR, sample="middle")
 
 

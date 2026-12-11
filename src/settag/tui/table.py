@@ -25,7 +25,7 @@ from settag.policy import (
 )
 from settag.tags import OwnedValues, task_evidence_from_owned
 from settag.tasks import AnalysisTask
-from settag.tui.entries import TASK_LABELS, TrackEntry, latest_analyzed_at, suggested_label
+from settag.tui.entries import TASK_LABELS, TrackEntry, suggested_label
 
 
 @dataclass(frozen=True)
@@ -174,16 +174,6 @@ def primary_review_predictions(entry: TrackEntry, context: RowContext) -> list[P
     return []
 
 
-def entry_analyzed_at(entry: TrackEntry, context: RowContext) -> str:
-    if entry.plan is not None:
-        value = latest_analyzed_at(entry.plan.desired, context.tasks)
-    elif entry.metadata is not None and entry.metadata.cached_plan is not None:
-        value = latest_analyzed_at(entry.metadata.cached_plan.desired, context.tasks)
-    else:
-        value = entry.metadata.analyzed_at if entry.metadata is not None else None
-    return value[:10] if value else "—"
-
-
 def reanalysis_tasks(entry: TrackEntry, context: RowContext) -> tuple[AnalysisTask, ...]:
     """The tasks enrichment will run again for a stale track, when not all of them.
 
@@ -219,6 +209,8 @@ def entry_analysis(entry: TrackEntry, context: RowContext) -> str:
             else "Needs analysis"
             if entry.plan_cached and entry.plan.enrichment_status != "current"
             else "Ready to review"
+            if entry.plan.needs_write_review
+            else "Up to date"
         )
     else:
         assert entry.metadata is not None

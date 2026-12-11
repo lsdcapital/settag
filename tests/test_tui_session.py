@@ -239,3 +239,34 @@ def test_library_cutoffs_rank_the_evidence_the_library_holds(tmp_path: Path) -> 
     assert cutoffs["mood-theme"]["Deep"] == 0.12
     session.load(entries[:-1])
     assert session.library_cutoffs(("mood-theme",)) == {"mood-theme": {}}
+
+
+def test_noop_plan_stays_out_of_review_and_written_clears_audio_failure(tmp_path: Path) -> None:
+    session = ReviewSession(("genre",))
+    path = tmp_path / "a.wav"
+    _silent_wav(path)
+    failure = AudioFailure("DecodeError: corrupt frame", 2, "2026-10-27T10:00:00Z")
+    session.load(
+        [
+            TrackEntry(
+                path=path,
+                metadata=replace(
+                    _metadata_track(path), audio_failure=failure, stale_tasks=("genre",)
+                ),
+            )
+        ]
+    )
+
+    plan = _plan(session, 0)
+    noop = replace(plan, owned_changes=(), target_file_genre=None)
+    session.accept_result(0, noop, None, completed=1)
+    assert session.review_indices == set()
+    assert session.write_selected == set()
+
+    session.accept_result(0, plan, None, completed=1)
+    assert session.review_indices == {0}
+    session.accept_written([plan])
+    assert session.entries[0].metadata is not None
+    assert session.entries[0].metadata.audio_failure is None
+    assert session.entries[0].metadata.stale_tasks == ()
+    assert not session.entries[0].audio_keeps_failing

@@ -9,10 +9,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import tempfile
 import time
 import unicodedata
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from http.client import HTTPException
@@ -20,7 +23,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 CACHE_VERSION = 1
 CACHE_SECONDS = 7 * 24 * 3600
@@ -323,10 +326,25 @@ class PublicPageProvider:
 
     @staticmethod
     def _http(url: str) -> bytes:
-        request = Request(url, headers={"User-Agent": "SetTag/Beatport-read-only-prototype"})
-        with urlopen(request, timeout=15) as response:
-            if urlparse(response.url).hostname not in {"beatport.com", "www.beatport.com"}:
+        allowed_hosts = {"beatport.com", "www.beatport.com"}
+
+        def _check_url(target: str) -> None:
+            parsed = urlparse(target)
+            if parsed.scheme != "https" or parsed.hostname not in allowed_hosts:
                 raise LookupStopped("Beatport redirected outside its public website")
+
+        class _SafeRedirectHandler(HTTPRedirectHandler):
+            def redirect_request(  # type: ignore[override]
+                self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+            ) -> Any:
+                _check_url(newurl)
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        _check_url(url)
+        request = Request(url, headers={"User-Agent": "SetTag/Beatport-read-only-prototype"})
+        opener = build_opener(_SafeRedirectHandler())
+        with opener.open(request, timeout=15) as response:
+            _check_url(response.url)
             body = response.read(MAX_PAGE_BYTES + 1)
             if len(body) > MAX_PAGE_BYTES:
                 raise LookupStopped("Beatport response exceeds page size limit")
@@ -339,21 +357,33 @@ class PublicPageProvider:
             else min(self.oldest_observation, timestamp)
         )
 
+    def _write_cache_atomic(self, destination: Path, content: str) -> None:
+        with suppress(OSError):
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".beatport-", suffix=".tmp", dir=self.cache_dir)
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(content)
+                os.replace(tmp_path, destination)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
     def _page(self, url: str, *, track_id: str = "") -> tuple[Candidate, ...]:
         cache_file = self.cache_dir / f"{hashlib.sha256(url.encode()).hexdigest()}.json"
         if cache_file.exists() and not self.refresh:
             try:
-                cached = json.loads(cache_file.read_text())
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
                 age = time.time() - cached["fetched_at"]
                 if cached["version"] == CACHE_VERSION and 0 <= age < CACHE_SECONDS:
                     result = parse_page(cached["body"], track_id=track_id)
                     self._observe(cached["fetched_at"])
                     self.cache_hits += 1
                     return result
-            except (ValueError, KeyError, TypeError, LookupStopped):
+            except (OSError, ValueError, KeyError, TypeError, LookupStopped):
                 pass
         if self.offline:
-            raise LookupStopped("Offline: no valid cached page available")
+            raise TrackLookupFailed("Offline: no valid cached page available")
         for attempt in range(3):
             if self.requests >= self.max_requests:
                 raise LookupStopped("Request budget exhausted")
@@ -372,14 +402,13 @@ class PublicPageProvider:
                     result = parse_page(body, track_id=track_id)
                 except LookupStopped:
                     # Diagnostic evidence only; never replay a failed parse as a cache hit.
-                    self.cache_dir.mkdir(parents=True, exist_ok=True)
-                    (self.cache_dir / "unparsed-page.html").write_text(body)
+                    self._write_cache_atomic(self.cache_dir / "unparsed-page.html", body)
                     raise
-                self.cache_dir.mkdir(parents=True, exist_ok=True)
                 observed = time.time()
                 self._observe(observed)
-                cache_file.write_text(
-                    json.dumps({"version": CACHE_VERSION, "fetched_at": observed, "body": body})
+                self._write_cache_atomic(
+                    cache_file,
+                    json.dumps({"version": CACHE_VERSION, "fetched_at": observed, "body": body}),
                 )
                 return result
             except HTTPError as error:
@@ -390,6 +419,10 @@ class PublicPageProvider:
                 if error.code == 429:
                     # Do not guess at a retry interval or keep issuing requests while limited.
                     raise LookupStopped("Beatport rate limited (HTTP 429); retry later") from error
+                if track_id and error.code in {404, 410}:
+                    raise TrackLookupFailed(
+                        f"Beatport track {track_id} not found (HTTP {error.code})"
+                    ) from error
                 if error.code < 500 or attempt == 2:
                     raise LookupStopped(f"Beatport HTTP {error.code}; batch stopped") from error
             except (URLError, TimeoutError, UnicodeError) as error:
@@ -402,7 +435,7 @@ class PublicPageProvider:
 
     def candidates(self, track: TrackIdentity) -> Sequence[Candidate]:
         if track.beatport_id:
-            if not track.beatport_id.isdigit():
+            if not (track.beatport_id.isascii() and track.beatport_id.isdigit()):
                 raise TrackLookupFailed("Invalid local Beatport ID")
             return self._page(
                 f"https://www.beatport.com/track/track/{track.beatport_id}",

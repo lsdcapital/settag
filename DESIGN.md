@@ -175,14 +175,14 @@ The app has two explicit phases:
 2. **Review:** inspect new ranked evidence, choose which staged changes to
    write, and optionally stage a conventional genre.
 
-The choose phase classifies each track as `Never analyzed`, `Analysis current`,
-`Reanalyze (model/config changed)`, or `Incomplete metadata`. Tracks needing
-analysis are not preselected: nothing is, so work runs only on tracks the user
-chose and a stray `R` cannot analyze a whole library. The
-library can be filtered to all tracks, tracks needing analysis, tracks missing
-a conventional genre, or up-to-date tracks. Analysis consumes the intersection
-of the current filtered view and its selected tracks; hidden selections are
-never silently included.
+The choose phase classifies each track's audio metadata (`not_analyzed`,
+`current`, `stale`, `invalid`, or `sample`) and presents one combined `Status`
+in plain words. Tracks needing analysis are not preselected: nothing is, so work
+runs only on tracks the user chose and a stray `R` cannot analyze a whole
+library. The library can be filtered to all tracks, tracks needing analysis,
+tracks missing a conventional genre, or up-to-date tracks. Analysis consumes the
+intersection of the current filtered view and its selected tracks; hidden
+selections are never silently included.
 
 Analysis is a serial background job layered over both phases. Its input batch
 is frozen at start. Each completed track is staged, persisted to the workbench,
@@ -216,20 +216,24 @@ The review phase has three distinct layers of state:
 3. an optional staged standard-genre target for each track.
 
 Changed tracks are checked for writing by default; `Space` checks or unchecks
-the highlighted track. After a new analysis, an empty conventional genre
-defaults to the conservative standard-genre suggestion; a non-empty genre is
-never replaced automatically. No candidate above the review cutoff means no
-default. `E` opens one genre screen where the user can enter or clear a value,
-or explicitly use the model suggestion. House-family children use an explicit
-allowlist to roll up to `House`; all other children retain their direct name.
-The inspector shows any roll-up, and every edit is shown as `before → after`.
+the highlighted track. After a new analysis, a fresh verified Beatport match
+stages its supplied genre label(s) by default (preserving an existing genre
+first when Beatport also supplies it), while audio-model suggestions only fill
+an empty conventional genre and never replace a non-empty genre automatically.
+Manual genre choices are always preserved, and every staged edit still requires
+explicit `W` + confirmation. No candidate above the review cutoff means no
+audio-model default. `E` opens one genre screen where the user can enter or
+clear a value, or explicitly use the suggestion. Audio-model suggestions strip
+only the Discogs parent prefix (for example `Electronic---Progressive House →
+Progressive House`), preserving the model's detailed genre; every edit is shown
+as `before → after`.
 
 Completed interactive analysis is persisted before review in a local SQLite
 workbench. On startup, the library remains the default view: a matching plan
-skips inference and appears as `Ready · date`, with `V` available to open saved
-results in review. A mismatched plan appears as `Reanalyze · date`. Returning
-to the library does not preselect ready plans, though the user may select one
-for deliberate reanalysis.
+skips inference and appears as `Ready to review`, with `V` available to open
+saved results in review. A mismatched plan appears as `Needs analysis`.
+Returning to the library does not preselect ready plans, though the user may
+select one for deliberate reanalysis.
 
 The Library table stays primary at full terminal width for comparing tracks.
 Review shows tracks with pending changes, plus analysis failures that need
@@ -252,15 +256,17 @@ choices. Nodes retain identity, expansion, cursor, and scroll when results arriv
 The inspector is secondary, hidden by default, and toggled with `I`. Review
 details lead with inclusion and planned changes, followed by candidate evidence
 and file identity. Raw scores are ranking evidence, not calibrated confidence.
-Enter opens Library details or expands/inspects a Review node; only R starts
-analysis and W opens write review. Confirmation dialogs still accept Enter.
-The footer changes with the current phase:
+In the library, `Enter` opens the highlighted track in review if its result is
+ready, or prompts to analyze just that track (`ConfirmAnalyzeScreen`); in
+review, `Enter` expands/collapses a branch or opens change details. Only `R`
+starts batch analysis and `W` opens write review. Confirmation dialogs still
+accept `Enter`. The footer reflects the active bindings for the current phase:
 
 ```text
-Choose: Space toggle · I details · A all/none · F filter · V review (when ready) · Enter details · R analyze · Q quit
-Analyzing in Library: I details · F filter · V review completed · Esc stop after current
-Analyzing in Review: Space toggle · A all/none · I details · E genre · S save · W write completed · Esc back to library
-Review: Space toggle · A all/none · I details · E genre · S save · Enter expand/details · W write
+Choose: Space toggle · A all/none · I details · F library filter · G genre filter · V review (when ready) · R analyze · C refresh Beatport · U undo · H hygiene · Q quit
+Analyzing in Library: I details · F library filter · G genre filter · V review completed · Esc stop after current
+Analyzing in Review: Space toggle · A all/none · I details · E genre · S save · W write completed · B/Esc back to library
+Review: Space toggle · A all/none · I details · E genre · S save · W write · B/Esc back to library · U undo · H hygiene · Q quit
 ```
 
 SetTag follows SetPath's Booth Compass palette so both DJ tools read as one
@@ -389,9 +395,11 @@ a reverted file does not regain its pre-write SHA-256.
 8. Ranked evidence is immutable in review and always written to SetTag-owned
    fields.
 9. A conventional genre changes only through a separate staged target.
-10. New TUI analysis may stage the conservative standard-genre suggestion only
-    when the conventional genre is empty; the user can edit or clear it before
-    writing.
+10. New TUI analysis may stage an audio-model standard-genre suggestion only
+    when the conventional genre is empty; a fresh, verified Beatport match may
+    stage its catalog genre(s) over an existing tag while keeping manual
+    choices untouched. In every case the user can edit or clear the staged
+    value before confirming a write.
 11. Predictions below the review cutoff are never suggested merely to force a
     result, but may remain in the bounded evidence bundle for consumers.
 12. Artwork, titles, artists, and metadata owned by other tools are preserved.
@@ -610,7 +618,7 @@ Current compact plans use `settag.plan/v6`:
     "mtime_ns": 1750000000000000000
   },
   "file_genre": [],
-  "target_file_genre": ["House"],
+  "target_file_genre": ["Progressive House"],
   "evidence": [
     {"label": "Electronic---Progressive House", "score": 0.664},
     {"label": "Electronic---Techno", "score": 0.069}
@@ -651,7 +659,7 @@ Current compact plans use `settag.plan/v6`:
       "Genre labels: 0 → 2",
       "Ranked score data: add"
     ],
-    "file_genre": "File genre: None → House"
+    "file_genre": "File genre: None → Progressive House"
   }
 }
 ```

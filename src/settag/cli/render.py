@@ -163,7 +163,7 @@ def _print_saved_plan_summary(
     print(f"  Analysis errors:  {failure_count}", file=sys.stderr)
     print(file=sys.stderr)
     print(
-        f"Preview: uv run settag preview {shlex.quote(str(plan_path))}",
+        f"Preview: settag preview {shlex.quote(str(plan_path))}",
         file=sys.stderr,
     )
     if failure_count:
@@ -173,7 +173,7 @@ def _print_saved_plan_summary(
         )
     else:
         print(
-            f"Apply:   uv run settag apply {shlex.quote(str(plan_path))}",
+            f"Apply:   settag apply {shlex.quote(str(plan_path))}",
             file=sys.stderr,
         )
 
@@ -252,7 +252,7 @@ def _print_plan_preview(plan_path: Path, planned: Sequence[PlannedWrite]) -> Non
     print()
     print("This preview reads only the saved plan; no audio files were checked or written.")
     print("Apply verifies every source and asks once before writing:")
-    print(f"  uv run settag apply {shlex.quote(str(plan_path))}")
+    print(f"  settag apply {shlex.quote(str(plan_path))}")
 
 
 def _print_recorder_outcome(recorder: BatchRecorder) -> None:
@@ -266,16 +266,16 @@ def _print_recorder_outcome(recorder: BatchRecorder) -> None:
 def _print_recent_batches(journal: WriteJournal, *, limit: int) -> int:
     batches = journal.recent(limit=limit)
     if not batches:
-        print("No SetTag writes have been journaled yet.", file=sys.stderr)
+        print("No SetTag writes have been journaled yet.")
         return 0
 
-    print(file=sys.stderr)
-    print("Recent SetTag writes", file=sys.stderr)
-    print(file=sys.stderr)
+    print()
+    print("Recent SetTag writes")
+    print()
     for batch in batches:
-        print(f"  {batch.batch_id}  {batch.started_at}  {batch.summary}", file=sys.stderr)
-    print(file=sys.stderr)
-    print("Revert one with: settag undo BATCH_ID", file=sys.stderr)
+        print(f"  {batch.batch_id}  {batch.started_at}  {batch.summary}")
+    print()
+    print("Revert one with: settag undo BATCH_ID")
     return 0
 
 

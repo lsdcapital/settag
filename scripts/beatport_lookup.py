@@ -58,7 +58,9 @@ def _cell(value: object) -> str:
 
 def write_report(output: Path, report: dict[str, Any]) -> None:
     output.mkdir(parents=True, exist_ok=True)
-    (output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    (output / "report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     lines = [
         "# Beatport read-only lookup experiment",
         "",
@@ -96,7 +98,7 @@ def write_report(output: Path, report: dict[str, Any]) -> None:
         if proposal:
             sources.append(f"Source for {_cell(Path(row['path']).name)}: {proposal['url']}")
     lines.extend(["", *sources])
-    (output / "report.md").write_text("\n".join(lines) + "\n")
+    (output / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main() -> int:
@@ -110,7 +112,7 @@ def main() -> int:
     parser.add_argument("--offline", action="store_true", help="Use cached pages only")
     parser.add_argument("--limit", type=int, default=30, choices=range(1, 51), metavar="1..50")
     args = parser.parse_args()
-    raw_paths = json.loads(args.paths.read_text())
+    raw_paths = json.loads(args.paths.read_text(encoding="utf-8"))
     if not isinstance(raw_paths, list) or not all(isinstance(p, str) for p in raw_paths):
         parser.error("--paths must contain a JSON array of path strings")
     paths = list(dict.fromkeys(Path(p).expanduser().resolve() for p in raw_paths))[: args.limit]

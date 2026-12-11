@@ -139,7 +139,12 @@ class AnalysisFlow(SetTagAppCore):
             # Persisted here, on the worker thread, so a slow or locked workbench
             # holds this thread rather than the event loop. The main thread only
             # learns the outcome, alongside the plan it is about to display.
-            persist_error = self._persist_item(staged) if staged is not None else None
+            self._flush_edit_saves()
+            persist_error = (
+                self._persist_item(staged)
+                if staged is not None and staged.needs_write_review
+                else None
+            )
             self.call_from_thread(
                 self._analysis_item_complete,
                 index,
@@ -243,13 +248,14 @@ class AnalysisFlow(SetTagAppCore):
         self._hide_analysis_activity()
         self.sub_title = "Review results" if self.phase == "review" else "Choose tracks to analyze"
         self.refresh_bindings()
-        if completed:
-            self._update_status(
-                f"Analysis stopped after {completed} of {total} tracks"
-                f"  ·  {remaining} remain selected"
-            )
-        else:
-            self._update_status("Analysis did not start; nothing was written")
+        if not self.busy:
+            if completed:
+                self._update_status(
+                    f"Analysis stopped after {completed} of {total} tracks"
+                    f"  ·  {remaining} remain selected"
+                )
+            else:
+                self._update_status("Analysis did not start; nothing was written")
         self.push_screen(ErrorScreen("Could not analyze selection", message))
 
     def _analysis_item_complete(
@@ -309,22 +315,28 @@ class AnalysisFlow(SetTagAppCore):
         self._hide_analysis_activity()
         self.refresh_bindings()
 
-        if self.phase == "choose" and self.review_indices and not self._analysis_navigation_changed:
+        if (
+            not self.busy
+            and self.phase == "choose"
+            and self.review_indices
+            and not self._analysis_navigation_changed
+        ):
             self._show_review()
         else:
             self._rebuild_table(preserve_view=True)
 
         if cancelled and remaining > 0:
             if completed:
-                # Someone who went back to the library meanwhile stays there.
-                if not self._analysis_navigation_changed:
-                    self._show_review()
-                self._update_status(
-                    f"Cancelled after {completed} of {total} tracks; {remaining} remain selected"
-                )
+                if not self.busy:
+                    self._update_status(
+                        f"Cancelled after {completed} of {total} tracks; "
+                        f"{remaining} remain selected"
+                    )
             else:
-                self._show_library()
-                self._update_status("Analysis cancelled; visible tracks remain selected")
+                if not self.busy and not self._analysis_navigation_changed:
+                    self._show_library()
+                if not self.busy:
+                    self._update_status("Analysis cancelled; visible tracks remain selected")
             return
 
         summary = (

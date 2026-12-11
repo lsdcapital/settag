@@ -515,3 +515,29 @@ def test_an_abandoned_attempt_restores_the_previous_record(tmp_path: Path) -> No
     other.write_bytes(b"fine")
     store.abandon_audio_attempt(other, store.begin_audio_attempt(other, "setup"), "setup")
     assert store.audio_failures((other,), "setup") == {}
+
+
+def test_relocate_ignores_corrupt_rows_at_target_path(tmp_path: Path) -> None:
+    old_path = tmp_path / "old.wav"
+    new_path = tmp_path / "new.wav"
+    _silent_wav(old_path)
+    plan = _plan(old_path)
+    store = WorkbenchStore(tmp_path / "state.sqlite3")
+    store.save(plan)
+    old_path.rename(new_path)
+    # Plant a corrupt row already keyed at new_path.
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            "INSERT INTO workbench_plans(path, plan_json, updated_at) VALUES (?, ?, ?)",
+            (str(new_path.resolve()), "not-json", "2026-01-01T00:00:00Z"),
+        )
+
+    assert store.relocate((new_path,)) == {}
+    assert (
+        store.load(
+            (new_path,),
+            expected_config_sha256=plan.desired["SETTAG_CONFIG_SHA256"][0],  # type: ignore[index]
+            expected_model_ids={"genre": plan.desired["SETTAG_MODEL"][0]},  # type: ignore[index]
+        )
+        == {}
+    )

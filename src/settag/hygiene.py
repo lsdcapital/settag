@@ -30,6 +30,7 @@ from settag.tags import (
 # ordinary English phrase. Short ones such as .to, .me, .co and .cc are left out:
 # "cue to.me" or "fade to.co" is a DJ note, not a promo link, and every one of
 # those addresses is still caught when it carries a scheme or www. prefix.
+_EMAIL_ADDRESS = re.compile(r"\S+@\S+\.\S+")
 _WEB_ADDRESS = re.compile(
     r"(?ix)(?:\bhttps?://|\bwww\.)\S+|"
     r"(?<!@)\b(?:[a-z0-9](?:[a-z0-9-]{0,62})\.)+"
@@ -345,7 +346,7 @@ def hygiene_finding(tag: HygieneTag) -> HygieneFinding | None:
             _add_reason(reasons, "duplicate value")
             continue
         seen.add(normalized)
-        if _WEB_ADDRESS.search(value):
+        if _WEB_ADDRESS.search(_EMAIL_ADDRESS.sub(" ", value)):
             _add_reason(reasons, "contains a web address")
             continue
         if tag.category in {"comment", "text"} and _PROMOTIONAL_COMMENT.search(value):
@@ -373,7 +374,11 @@ def plan_hygiene_track(
     known = {finding.field: finding for finding in track.findings}
     if not selected:
         raise ValueError(f"No hygiene changes selected for {track.path}")
+    seen_fields: set[str] = set()
     for finding in selected:
+        if finding.field in seen_fields:
+            raise ValueError(f"Duplicate hygiene finding for {track.path}: {finding.label}")
+        seen_fields.add(finding.field)
         if known.get(finding.field) != finding:
             raise ValueError(f"Hygiene finding does not belong to {track.path}: {finding.label}")
     return HygienePlan(
@@ -405,8 +410,13 @@ def summarize_hygiene(plans: Sequence[HygienePlan]) -> HygieneSummary:
 def preflight_hygiene(plans: Sequence[HygienePlan]) -> tuple[PreparedHygiene, ...]:
     prepared: list[PreparedHygiene] = []
     errors: list[str] = []
+    seen_paths: set[Path] = set()
     for plan in plans:
         try:
+            resolved = plan.path.expanduser().resolve()
+            if resolved in seen_paths:
+                raise RuntimeError(f"duplicate path in hygiene plan: {plan.path}")
+            seen_paths.add(resolved)
             if not plan.path.is_file():
                 raise RuntimeError(f"file is missing: {plan.path}")
             stat = plan.path.stat()

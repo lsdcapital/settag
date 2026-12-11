@@ -12,6 +12,7 @@ from textual.worker import Worker, WorkerState
 
 from settag.tui.analysis_flow import AnalysisFlow
 from settag.tui.entries import TuiOutcome
+from settag.tui.screens import ErrorScreen
 from settag.tui.style import APP_CSS
 from settag.tui.undo_flow import UndoFlow
 from settag.tui.write_flow import WriteFlow
@@ -60,7 +61,9 @@ class SetTagApp(AnalysisFlow, WriteFlow, UndoFlow):
         group = event.worker.group
         if group == "analysis":
             self._analysis_failed(message)
-        elif group in {"write", "save"}:
+        elif group == "save":
+            self.push_screen(ErrorScreen("Could not save plan", message))
+        elif group == "write":
             self._write_failed(
                 "Write stopped unexpectedly",
                 f"{message}\n\nFiles already written were journaled and can be undone.",

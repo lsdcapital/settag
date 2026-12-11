@@ -184,7 +184,9 @@ def _cell(value: object) -> str:
 
 def write_report(output: Path, report: dict[str, Any]) -> None:
     output.mkdir(parents=True, exist_ok=True)
-    (output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    (output / "report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     lines = [
         "# Audio quality experiment",
         "",
@@ -223,14 +225,23 @@ def write_report(output: Path, report: dict[str, Any]) -> None:
             "; ".join(row.get("reasons", [])),
         ]
         lines.append("| " + " | ".join(_cell(c) for c in cells) + " |")
-    (output / "report.md").write_text("\n".join(lines) + "\n")
+    (output / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _positive_int(raw: str) -> int:
+    value = int(raw)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path, help="A track or a directory to scan")
     parser.add_argument("--output", type=Path, required=True, help="Report directory")
-    parser.add_argument("--limit", type=int, default=200, help="Tracks to check (default 200)")
+    parser.add_argument(
+        "--limit", type=_positive_int, default=200, help="Tracks to check (default 200)"
+    )
     parser.add_argument(
         "--seed", type=int, default=0, help="Sampling seed when a directory has more tracks"
     )

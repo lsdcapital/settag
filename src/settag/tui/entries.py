@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 from settag.plans import PlannedWrite
-from settag.policy import MIN_GENRE_SECONDS, Prediction
+from settag.policy import Prediction
 from settag.tags import OwnedValues, read_task_provenance
 from settag.tasks import AnalysisTask
 from settag.workflow import (
@@ -46,14 +46,6 @@ NEXT_STEP_LABELS: dict[NextStep, str] = {
 
 LibraryFilter = Literal["all", "needs_analysis", "missing_genre", "current"]
 GenreFilter = Literal["all", "needs_review", "missing_genre", "matches"]
-
-STATUS_LABELS = {
-    "not_analyzed": "Never analyzed",
-    "current": "Current (model and settings match)",
-    "stale": "Reanalyze (model/config changed)",
-    "invalid": "Incomplete metadata",
-    "sample": f"Sample (shorter than the {MIN_GENRE_SECONDS}s the genre model reads)",
-}
 
 TASK_LABELS: dict[AnalysisTask, str] = {
     "genre": "Genre",
@@ -115,8 +107,6 @@ class TrackEntry:
             self.analysis_error is not None or self.needs_analysis or self.audio_keeps_failing
         ):
             return "enrich"
-        if self.plan is not None:
-            return "review"
         return None
 
     @property

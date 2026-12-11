@@ -55,7 +55,9 @@ class ReviewSession:
         # R cannot analyze a whole library.
         self.analysis_selected = set()
         self.review_indices = {
-            index for index, entry in enumerate(self.entries) if entry.plan is not None
+            index
+            for index, entry in enumerate(self.entries)
+            if entry.needs_write_review or entry.analysis_error is not None
         }
         self.write_selected = {
             index for index in self.review_indices if self.entries[index].needs_write_review
@@ -124,10 +126,11 @@ class ReviewSession:
             entry.plan = plan
             entry.plan_cached = False
             entry.analysis_error = None
-            self.review_indices.add(index)
             if plan.needs_write_review:
+                self.review_indices.add(index)
                 self.write_selected.add(index)
             else:
+                self.review_indices.discard(index)
                 self.write_selected.discard(index)
         else:
             entry.plan = None
@@ -193,8 +196,10 @@ class ReviewSession:
         updated = stage_file_genre(item, genres)
         self.entries[index].plan = updated
         if updated.needs_write_review:
+            self.review_indices.add(index)
             self.write_selected.add(index)
         else:
+            self.review_indices.discard(index)
             self.write_selected.discard(index)
         return updated
 
@@ -233,6 +238,7 @@ class ReviewSession:
                 owned=item.desired,
                 standard_genre=standard_genre,
                 status="current",
+                clear_audio_failure=True,
             )
             entry = self.entries[index]
             if entry.metadata is not None and item.enrichment is not None:
@@ -276,6 +282,7 @@ class ReviewSession:
         owned: OwnedValues,
         standard_genre: tuple[str, ...],
         status: MetadataStatus,
+        clear_audio_failure: bool = False,
     ) -> None:
         """Point one row at the metadata a file now holds.
 
@@ -300,6 +307,8 @@ class ReviewSession:
             cached_plan=None,
             cache_status=None,
             cache_reason=None,
+            stale_tasks=(),
+            audio_failure=None if clear_audio_failure else entry.metadata.audio_failure,
         )
 
     def _clear(self, index: int) -> None:

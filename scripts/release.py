@@ -133,6 +133,7 @@ def release(*, bump: str, assume_yes: bool) -> None:
     if output("git", "status", "--porcelain"):
         raise ReleaseError("The checks changed the worktree; inspect the changes before releasing.")
 
+    pre_release_head = output("git", "rev-parse", "HEAD")
     write_version(old_version, new_version)
     run("git", "diff", "--check")
     run("git", "add", str(VERSION_FILE.relative_to(ROOT)))
@@ -140,7 +141,16 @@ def release(*, bump: str, assume_yes: bool) -> None:
 
     tag = f"v{new_version}"
     run("git", "tag", "-a", tag, "-m", f"SetTag {tag}")
-    run("git", "push", "--atomic", "origin", "main", tag)
+    try:
+        run("git", "push", "--atomic", "origin", "main", tag)
+    except subprocess.CalledProcessError:
+        print(
+            f"Push failed; rolling back local tag {tag} and release commit...",
+            file=sys.stderr,
+        )
+        subprocess.run(("git", "tag", "-d", tag), cwd=ROOT, check=False)
+        subprocess.run(("git", "reset", "--hard", pre_release_head), cwd=ROOT, check=False)
+        raise
     print(f"Pushed {tag}; the GitHub release workflow is now running.")
 
 

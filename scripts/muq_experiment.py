@@ -47,6 +47,8 @@ def unit(vector):
 def select(args):
     import mutagen
 
+    if args.library is None:
+        raise ValueError("--library is required for select")
     groups = defaultdict(list)
     for path in sorted(args.library.rglob("*")):
         if path.suffix.lower() not in {".mp3", ".flac", ".aiff", ".aif", ".wav", ".m4a"}:
@@ -118,10 +120,12 @@ def infer(args):
     import essentia
     import essentia.standard as es
 
-    tracks = json.loads((args.run / "manifest.json").read_text())["tracks"]
+    tracks = json.loads((args.run / "manifest.json").read_text(encoding="utf-8"))["tracks"]
     output = args.run / f"{args.command}.jsonl"
     existing = (
-        [json.loads(line) for line in output.read_text().splitlines()] if output.exists() else []
+        [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+        if output.exists()
+        else []
     )
     completed = {row["id"] for row in existing}
     sources = {track["id"]: track["sha256"] for track in tracks}
@@ -137,7 +141,12 @@ def infer(args):
         from settag.embeddings import pooled_embedding
 
         model_path = spec.path(args.models, "embedding")
-        assert sha256_file(model_path) == spec.file("embedding").sha256
+        actual_sha = sha256_file(model_path)
+        expected_sha = spec.file("embedding").sha256
+        if actual_sha != expected_sha:
+            raise RuntimeError(
+                f"SHA-256 mismatch for {model_path.name}: expected {expected_sha}, got {actual_sha}"
+            )
         model = vars(es)["TensorflowPredictEffnetDiscogs"](
             graphFilename=str(model_path), output=spec.embedding_output
         )
@@ -161,7 +170,7 @@ def infer(args):
 
         torch.set_num_threads(4)
         torch.manual_seed(20260909)
-        info = json.loads((args.run / "model-info.json").read_text())
+        info = json.loads((args.run / "model-info.json").read_text(encoding="utf-8"))
         snapshot = Path(
             snapshot_download(
                 "OpenMuQ/MuQ-large-msd-iter",
@@ -201,7 +210,7 @@ def infer(args):
     }
     recipe_path = args.run / f"{args.command}-recipe.json"
     if recipe_path.exists():
-        if json.loads(recipe_path.read_text()) != recipe:
+        if json.loads(recipe_path.read_text(encoding="utf-8")) != recipe:
             raise RuntimeError("Recipe changed: use a new run directory")
     else:
         write_json(recipe_path, recipe)
@@ -210,7 +219,7 @@ def infer(args):
         flush=True,
     )
     count = 0
-    with output.open("a") as handle:
+    with output.open("a", encoding="utf-8") as handle:
         for track in tracks:
             if track["id"] in completed:
                 continue
@@ -246,6 +255,8 @@ def infer(args):
                             raise ValueError(f"Nonfinite MuQ output: {track['id']} at {begin}")
                         total += features.sum(axis=0, dtype=np.float64)
                         frames += len(features)
+                if frames == 0:
+                    raise ValueError(f"Empty MuQ audio/features for {track['id']}")
                 vector, chunks = unit(total / frames), len(boundaries) - 1
             inferred = time.perf_counter()
             if sha256_file(path) != track["sha256"]:
@@ -276,10 +287,13 @@ def infer(args):
 
 
 def report(args):
-    tracks = json.loads((args.run / "manifest.json").read_text())["tracks"]
+    tracks = json.loads((args.run / "manifest.json").read_text(encoding="utf-8"))["tracks"]
     results, matrices = {}, {}
     for name in ("effnet", "muq"):
-        rows = [json.loads(line) for line in (args.run / f"{name}.jsonl").read_text().splitlines()]
+        rows = [
+            json.loads(line)
+            for line in (args.run / f"{name}.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
         by_id = {row["id"]: row for row in rows}
         if len(rows) != len(tracks) or set(by_id) != {t["id"] for t in tracks}:
             raise RuntimeError(f"Incomplete/duplicate {name} coverage")
@@ -289,6 +303,8 @@ def report(args):
         matrix = np.array([by_id[t["id"]]["vector"] for t in tracks])
         if not np.isfinite(matrix).all() or not np.allclose(np.linalg.norm(matrix, axis=1), 1):
             raise ValueError("Invalid normalized embeddings")
+        if len(tracks) < 6:
+            raise ValueError("Report requires at least 6 tracks to compute top-5 neighbours")
         similarity = matrix @ matrix.T
         np.fill_diagonal(similarity, -np.inf)
         matrices[name] = np.argsort(-similarity, axis=1, kind="stable")[:, :5]

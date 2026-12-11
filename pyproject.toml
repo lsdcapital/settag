@@ -81,8 +81,17 @@ exclude = [
   "site/",
   ".github/",
   ".conductor/",
+  ".context/",
+  ".gitignore",
   "scripts/",
+  "docs/",
+  "Makefile",
   "PRODUCT.md",
+  "TODO.md",
+  "uv.lock",
+  "tests/test_release.py",
+  "tests/test_muq_experiment.py",
+  "tests/test_muq_playlist_eval.py",
 ]
 
 [tool.pytest.ini_options]

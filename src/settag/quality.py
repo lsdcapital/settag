@@ -39,6 +39,9 @@ _EXPECTED_CONTAINERS: dict[str, type] = {
 }
 
 
+_LOSSLESS_MP4_CODECS = frozenset({"alac", "flac", "lpcm", "twos", "sowt", "ipcm"})
+
+
 def header_quality_notes(path: Path, audio: Any) -> tuple[str, ...]:
     """Notes for one file, given the mutagen object its tags were read from."""
     expected = _EXPECTED_CONTAINERS.get(path.suffix.lower())
@@ -52,10 +55,12 @@ def header_quality_notes(path: Path, audio: Any) -> tuple[str, ...]:
     kbps = round((getattr(info, "bitrate", 0) or 0) / 1000)
     if isinstance(audio, MP3):
         variable = info.bitrate_mode in {BitrateMode.VBR, BitrateMode.ABR}
-        if kbps < (MIN_VBR_KBPS if variable else MIN_CBR_KBPS):
+        if kbps and kbps < (MIN_VBR_KBPS if variable else MIN_CBR_KBPS):
             notes.append(f"low bitrate ({kbps} kbps{' average' if variable else ''})")
-    elif isinstance(audio, MP4) and getattr(info, "codec", "") != "alac" and kbps < MIN_VBR_KBPS:
-        notes.append(f"low bitrate ({kbps} kbps average)")
+    elif isinstance(audio, MP4):
+        codec = str(getattr(info, "codec", "") or "").lower()
+        if codec not in _LOSSLESS_MP4_CODECS and kbps and kbps < MIN_VBR_KBPS:
+            notes.append(f"low bitrate ({kbps} kbps average)")
 
     sample_rate = getattr(info, "sample_rate", 0) or 0
     if sample_rate and sample_rate < MIN_SAMPLE_RATE:

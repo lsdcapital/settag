@@ -31,8 +31,10 @@ class EnrichmentState:
 
 def enrichment_record(owned: Mapping[str, list[str] | None]) -> dict[str, Any] | None:
     raw = owned.get("SETTAG_ENRICHMENT")
+    if not raw or len(raw) != 1:
+        return None
     try:
-        value = json.loads(raw[0]) if raw else None
+        value = json.loads(raw[0])
         if isinstance(value, dict) and value.get("schema") == ENRICHMENT_SCHEMA:
             return value
     except (ValueError, TypeError):
@@ -43,8 +45,10 @@ def enrichment_record(owned: Mapping[str, list[str] | None]) -> dict[str, Any] |
 def catalog_evidence(owned: Mapping[str, list[str] | None]) -> dict[str, Any] | None:
     """Parse retained evidence defensively; freshness is checked separately."""
     raw = owned.get("SETTAG_BEATPORT")
+    if not raw or len(raw) != 1:
+        return None
     try:
-        value = json.loads(raw[0]) if raw else None
+        value = json.loads(raw[0])
     except (ValueError, TypeError):
         return None
     if not isinstance(value, dict) or value.get("schema") != "settag.beatport/v1":

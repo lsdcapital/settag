@@ -65,6 +65,7 @@ def metadata_inspector(entry: TrackEntry, *, context: RowContext) -> list[str]:
     genre = ", ".join(metadata.genre_state.standard) or "None"
     evidence_owned = entry.plan.desired if entry.plan is not None else metadata.owned
     if entry.plan is not None:
+        summary_owned: OwnedValues = dict(entry.plan.evidence_view)
         review = describe_evidence(entry.plan)
     else:
         display_owned = dict(metadata.evidence_view)
@@ -80,6 +81,7 @@ def metadata_inspector(entry: TrackEntry, *, context: RowContext) -> list[str]:
                 audio_complete=record.get("audio") == "complete",
                 catalog={"status": "unavailable", "reason": "Catalog check needs refreshing"},
             )
+        summary_owned = display_owned
         selected = (
             tuple(context.select_for_review(metadata.stored_predictions))
             if metadata.status == "current"
@@ -94,7 +96,7 @@ def metadata_inspector(entry: TrackEntry, *, context: RowContext) -> list[str]:
         if partial
         else []
     )
-    lines.extend(_summary(entry, context, genre, evidence_owned))
+    lines.extend(_summary(entry, context, genre, summary_owned))
     lines.extend(
         [
             "",
@@ -142,7 +144,12 @@ def metadata_inspector(entry: TrackEntry, *, context: RowContext) -> list[str]:
     return lines
 
 
-def _summary(entry: TrackEntry, context: RowContext, genre: str, owned: OwnedValues) -> list[str]:
+def _summary(
+    entry: TrackEntry,
+    context: RowContext,
+    genre: str,
+    owned: OwnedValues,
+) -> list[str]:
     """What SetTag thinks of the track, its state, and what Enter does next."""
     check = genre_check(entry, context)
     if check.suggested_genre is None:

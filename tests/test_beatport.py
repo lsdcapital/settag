@@ -314,3 +314,22 @@ def test_expired_cache_entries_are_pruned(tmp_path: Path) -> None:
 
     assert fresh.exists()
     assert not expired.exists()
+
+
+def test_offline_cache_miss_fails_only_that_track(tmp_path: Path) -> None:
+    provider = PublicPageProvider(
+        tmp_path, offline=True, fetch=lambda _url: pytest.fail("Network used")
+    )
+    with pytest.raises(TrackLookupFailed, match="Offline"):
+        provider.candidates(SOURCE)
+
+
+def test_non_ascii_beatport_id_and_detail_404_fail_only_that_track(tmp_path: Path) -> None:
+    def fetch_404(url: str) -> bytes:
+        raise HTTPError(url, 404, "Not Found", Message(), None)
+
+    provider = PublicPageProvider(tmp_path, fetch=fetch_404, sleep=lambda _: None)
+    with pytest.raises(TrackLookupFailed, match="Invalid local Beatport ID"):
+        provider.candidates(replace(SOURCE, beatport_id="١٢٣"))
+    with pytest.raises(TrackLookupFailed, match="HTTP 404"):
+        provider.candidates(replace(SOURCE, beatport_id="999999"))

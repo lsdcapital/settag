@@ -171,9 +171,17 @@ Beatport receives artist/title or ISRC search text; audio is not uploaded. The p
 provider is used without login; the authenticated experiment remains separate.
 SetPath does not yet import or rank with this field.
 
-## Enrichment contract v2
+## Enrichment contract v2 (historical prototype note)
 
-`SETTAG_ENRICHMENT` now stores `settag.enrichment/v2` separately from existing audio
+> **Superseded by SQLite enrichment history:** Current SetTag builds store
+> `settag.enrichment/v2` records in the local SQLite database
+> (`enrichment_history`) rather than writing `SETTAG_ENRICHMENT` into audio
+> tags, and completed catalog checks no longer expire after seven days (press
+> `C` to refresh them). See [DESIGN.md](../DESIGN.md#local-workbench) and
+> [README.md](../README.md#combined-enrichment-workflow) for the current
+> contract.
+
+`SETTAG_ENRICHMENT` originally stored `settag.enrichment/v2` separately from existing audio
 provenance. The application version remains 0.2.1; this is not an application release.
 Older model-only or unversioned enrichment results need enrichment, but compatible
 audio predictions are retained, including valid pending workbench results.

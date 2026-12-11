@@ -7,7 +7,9 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
+import stat
 import sys
 import time
 from abc import ABC, abstractmethod
@@ -174,7 +176,7 @@ def build_task_owned_values(
 
     if evidence_by_task:
         desired["SETTAG_VERSION"] = [__version__]
-    if "genre" in evidence_by_task:
+    if "genre" in evidence_by_task and "genre" in provenance_by_task:
         genre = provenance_by_task["genre"]
         model = genre.get("model")
         model_id = model.get("id") if isinstance(model, dict) else None
@@ -186,6 +188,10 @@ def build_task_owned_values(
         desired["SETTAG_CONFIG_SHA256"] = (
             [config_sha256] if isinstance(config_sha256, str) else None
         )
+    elif "genre" not in provenance:
+        desired["SETTAG_MODEL"] = None
+        desired["SETTAG_ANALYZED_AT"] = None
+        desired["SETTAG_CONFIG_SHA256"] = None
 
     desired["SETTAG_PROVENANCE"] = (
         [
@@ -293,10 +299,11 @@ class OwnedTagStore(ABC):
             TagChange(
                 field=field,
                 before=before,
-                after=after,
+                after=normalized_after,
             )
             for field, after in desired.items()
-            if (before := self.read_hygiene_value(field)) != after
+            for normalized_after in (after or None,)
+            if (before := self.read_hygiene_value(field)) != normalized_after
         )
         return TagPlan(format=self.format_name, changes=changes)
 
@@ -341,16 +348,21 @@ class OwnedTagStore(ABC):
 
         The temporary keeps the original suffix so container detection behaves identically.
         """
-        if not self.path.exists():
-            # No original exists, so there is nothing an interrupted write could damage and
-            # nothing to read a candidate back from. Write directly.
+        try:
+            current_lstat = self.path.lstat()
+        except FileNotFoundError as error:
+            if self.loaded_stat is not None:
+                raise TagStateChangedError(
+                    f"{self.path} disappeared before SetTag finished writing it"
+                ) from error
+            # No original existed when the store was created, so write directly.
             self._save()
             return
 
-        original = self.loaded_stat or self.path.stat()
-        _refuse_unsafe_replacement(self.path, original)
+        original = self.loaded_stat or current_lstat
+        _refuse_unsafe_replacement(self.path, current_lstat)
         _sweep_stale_temporaries(self.path.parent)
-        temporary = _temporary_for(self.path)
+        temporary = _create_temporary_for(self.path)
         try:
             shutil.copy2(self.path, temporary)
             self._save(temporary)
@@ -376,9 +388,15 @@ class OwnedTagStore(ABC):
     def _check_unchanged_since_load(self) -> None:
         if self.loaded_stat is None:
             return
-        current = self.path.stat()
+        try:
+            current = self.path.lstat()
+        except FileNotFoundError as error:
+            raise TagStateChangedError(
+                f"{self.path} disappeared while SetTag was writing it"
+            ) from error
         before = self.loaded_stat
-        if (current.st_size, current.st_mtime_ns, current.st_ino) != (
+        if (current.st_mode, current.st_size, current.st_mtime_ns, current.st_ino) != (
+            before.st_mode,
             before.st_size,
             before.st_mtime_ns,
             before.st_ino,
@@ -561,7 +579,7 @@ def _named_hygiene_category(name: str) -> HygieneCategory | None:
 
 def _id3_field(frame_id: str, *parts: str) -> str:
     encoded = ":".join(quote(part, safe="") for part in parts)
-    return f"ID3:{frame_id}" + (f":{encoded}" if encoded else "")
+    return f"ID3:{frame_id}" + (f":{encoded}" if parts else "")
 
 
 def _parse_hygiene_field(field: str, expected: str) -> tuple[str, tuple[str, ...]]:
@@ -703,17 +721,17 @@ class Id3OwnedTagStore(OwnedTagStore):
         if not isinstance(tags, ID3):
             raise UnsupportedTagFormatError(f"Expected ID3 metadata in {self.path}")
 
-        frames = tags.getall(self.field_name(description))
-        if not frames:
+        frame = tags.get(self.field_name(description))
+        if frame is None:
             return None
-        return [str(value) for frame in frames for value in frame.text]
+        return [str(value) for value in frame.text]
 
     def write_value(self, description: str, values: list[str] | None) -> None:
         tags = self.ensure_tags()
         if not isinstance(tags, ID3):
             raise UnsupportedTagFormatError(f"Expected ID3 metadata in {self.path}")
 
-        tags.delall(self.field_name(description))
+        tags.pop(self.field_name(description), None)
         if values is not None:
             tags.add(TXXX(encoding=ENCODING_UTF8, desc=description, text=values))
 
@@ -793,7 +811,7 @@ class Id3OwnedTagStore(OwnedTagStore):
             raise UnsupportedTagFormatError(f"Expected ID3 metadata in {self.path}")
         frame_id, parts = _parse_hygiene_field(field, "ID3")
         hash_key = _id3_hash_key(frame_id, parts)
-        tags.delall(hash_key)
+        tags.pop(hash_key, None)
         if not values:
             return
         if frame_id == "COMM":
@@ -998,6 +1016,8 @@ class Mp4OwnedTagStore(OwnedTagStore):
             elif key == "\xa9too":
                 label, category = "Encoder", "encoder"
             elif key.startswith("----:"):
+                if key.startswith(f"----:{MP4_MEAN}:"):
+                    continue
                 name = key.rsplit(":", 1)[-1]
                 category = _named_hygiene_category(name)
                 if category is None:
@@ -1076,6 +1096,10 @@ def _refuse_unsafe_replacement(path: Path, original: os.stat_result) -> None:
     replacement belongs to whoever wrote it, so a file owned by another user would change
     hands, which only root can undo.
     """
+    if stat.S_ISLNK(original.st_mode):
+        raise TagWriteRefusedError(
+            f"{path} is a symlink; replacing it would overwrite the link instead of its target"
+        )
     if original.st_nlink > 1:
         raise TagWriteRefusedError(
             f"{path} has {original.st_nlink} hard links; replacing it would leave the "
@@ -1135,6 +1159,14 @@ def _keep_creation_time(candidate: Path, original: os.stat_result) -> None:
         return
     with suppress(Exception):
         libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        libc.setattrlist.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_ulong,
+        ]
+        libc.setattrlist.restype = ctypes.c_int
         seconds = int(birthtime)
         nanoseconds = min(round((birthtime - seconds) * 1_000_000_000), 999_999_999)
         attributes = _AttrList(bitmapcount=_ATTR_BIT_MAP_COUNT, commonattr=_ATTR_CMN_CRTIME)
@@ -1153,7 +1185,7 @@ STALE_TEMPORARY_SECONDS = 60 * 60
 
 # Candidate names `_temporary_for` makes, and the visible name earlier versions used.
 _TEMPORARY_NAME = re.compile(
-    rf"^(?:\..+{re.escape(WRITE_TEMPORARY_MARKER)}-\d+|.+{re.escape(WRITE_TEMPORARY_MARKER)})"
+    rf"^(?:\..+{re.escape(WRITE_TEMPORARY_MARKER)}-\d+(?:-[0-9a-f]+)?|.+{re.escape(WRITE_TEMPORARY_MARKER)})"
     rf"\.[A-Za-z0-9]+$",
     re.ASCII,
 )
@@ -1162,15 +1194,42 @@ _TEMPORARY_NAME = re.compile(
 # once per write, keeps a batch over one large folder from listing it for every file.
 _swept_directories: set[Path] = set()
 
+_MAX_FILENAME_BYTES = 255
 
-def _temporary_for(path: Path) -> Path:
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _temporary_for(path: Path, token: str | None = None) -> Path:
     """Name the candidate a write is built in.
 
     Hidden, so a candidate abandoned by a hard kill does not show up in Finder or in a
-    DJ app's folder import, and unique to the process, so two runs never share one. It
-    keeps the original suffix so container detection behaves identically.
+    DJ app's folder import, and unique per write so concurrent calls never collide. The
+    stem is bounded so long track names stay within filesystem filename limits, and the
+    original suffix is kept so container detection behaves identically.
     """
-    return path.with_name(f".{path.stem}{WRITE_TEMPORARY_MARKER}-{os.getpid()}{path.suffix}")
+    unique = token if token is not None else secrets.token_hex(4)
+    tail = f"{WRITE_TEMPORARY_MARKER}-{os.getpid()}-{unique}{path.suffix}"
+    available = _MAX_FILENAME_BYTES - 1 - len(os.fsencode(tail))
+    stem = _truncate_utf8(path.stem, max(1, available)) or "t"
+    return path.with_name(f".{stem}{tail}")
+
+
+def _create_temporary_for(path: Path) -> Path:
+    """Create the temporary candidate exclusively with ``O_EXCL``."""
+    for _ in range(16):
+        candidate = _temporary_for(path)
+        try:
+            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return candidate
+    raise OSError(f"Could not create unique temporary file beside {path}")
 
 
 def _sweep_stale_temporaries(directory: Path) -> None:
@@ -1213,6 +1272,13 @@ def _copy_extended_attributes(source: Path, target: Path) -> None:
         return
     with suppress(Exception):
         libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        libc.copyfile.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        libc.copyfile.restype = ctypes.c_int
         libc.copyfile(
             os.fsencode(source), os.fsencode(target), None, _COPYFILE_ACL | _COPYFILE_XATTR
         )
@@ -1236,14 +1302,14 @@ def _fsync_directory(directory: Path) -> None:
     with suppress(OSError):
         fd = os.open(directory, os.O_RDONLY)
         try:
-            os.fsync(fd)
+            _full_fsync(fd)
         finally:
             os.close(fd)
 
 
 def owned_tag_store(path: Path) -> OwnedTagStore:
     try:
-        loaded_stat = path.stat()
+        loaded_stat = path.lstat()
     except OSError:
         loaded_stat = None
     try:
@@ -1299,10 +1365,18 @@ def track_identity(store: OwnedTagStore) -> TrackIdentity:
             frame = tags.get(id3)
             return tuple(str(v).strip() for v in getattr(frame, "text", ()) if str(v).strip())
         key = mp4 if isinstance(store.audio, MP4) else vorbis
-        return tuple(
-            (v.decode("utf-8") if isinstance(v, bytes) else str(v)).strip()
-            for v in tags.get(key, ())
-        )
+        decoded: list[str] = []
+        for raw in tags.get(key, ()):
+            if isinstance(raw, bytes):
+                try:
+                    text = raw.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    continue
+            else:
+                text = str(raw).strip()
+            if text:
+                decoded.append(text)
+        return tuple(decoded)
 
     def first(id3: str, vorbis: str, mp4: str) -> str:
         return next(iter(values(id3, vorbis, mp4)), "")

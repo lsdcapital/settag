@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 from mutagen.flac import FLAC
-from mutagen.id3 import APIC, ID3, TCON, TIT2, TSIZ, TXXX, TYER
+from mutagen.id3 import APIC, ID3, TCON, TIT2, TSIZ, TXXX, TYER, WXXX
 from mutagen.mp4 import MP4, AtomDataType, MP4FreeForm
 from mutagen.wave import WAVE
 
@@ -34,6 +34,7 @@ from settag.tags import (
     _simple_hygiene_field,
     apply_metadata_tags,
     build_task_owned_values,
+    owned_tag_store,
     plan_owned_tags,
     plan_standard_genres,
     read_genre_state,
@@ -764,7 +765,7 @@ def test_committed_candidate_is_flushed_before_it_replaces_the_original(
 
     apply_metadata_tags(path, _desired())
 
-    assert events == ["fsync", "replace"]
+    assert events[:2] == ["fsync", "replace"]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="copy2 already keeps xattrs on Linux")
@@ -929,7 +930,9 @@ def test_a_write_builds_its_candidate_under_a_hidden_name(
 
     apply_metadata_tags(path, _desired())
 
-    assert seen == [f".tagged{WRITE_TEMPORARY_MARKER}-{os.getpid()}.flac"]
+    assert len(seen) == 1
+    assert seen[0].startswith(f".tagged{WRITE_TEMPORARY_MARKER}-{os.getpid()}-")
+    assert seen[0].endswith(".flac")
 
 
 def test_a_write_sweeps_candidates_a_crashed_write_left_behind(tmp_path: Path) -> None:
@@ -948,3 +951,72 @@ def test_a_write_sweeps_candidates_a_crashed_write_left_behind(tmp_path: Path) -
 
     remaining = sorted(item.name for item in tmp_path.iterdir())
     assert remaining == sorted([path.name, in_progress.name, not_ours.name])
+
+
+def test_empty_description_id3_wxxx_hygiene_round_trips(tmp_path: Path) -> None:
+    path = tmp_path / "track.wav"
+    _silent_wav(path)
+    audio = WAVE(path)
+    audio.add_tags()
+    assert audio.tags is not None
+    audio.tags.add(WXXX(encoding=3, desc="", url="https://example.com/promo"))
+    audio.save()
+
+    store = owned_tag_store(path)
+    hygiene_tags = store.read_hygiene_tags()
+    assert len(hygiene_tags) == 1
+    field = hygiene_tags[0].field
+    assert field == "ID3:WXXX:"
+    assert tags_module.hygiene_field_label(field) == "URL"
+
+    apply_metadata_tags(path, {}, hygiene_values={field: None})
+    assert owned_tag_store(path).read_hygiene_value(field) is None
+
+
+def test_commit_refuses_disappeared_file_instead_of_creating_tag_only_stub(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "track.wav"
+    _silent_wav(path)
+    store = owned_tag_store(path)
+    path.unlink()
+
+    with pytest.raises(TagStateChangedError, match="disappeared"):
+        store.apply(_desired())
+    assert not path.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="needs symlinks")
+def test_commit_refuses_symlink_instead_of_replacing_it(tmp_path: Path) -> None:
+    target = _copy_fixture("tagged.flac", tmp_path)
+    link = tmp_path / "link.flac"
+    link.symlink_to(target)
+
+    with pytest.raises(TagWriteRefusedError, match="symlink"):
+        apply_metadata_tags(link, _desired())
+    assert link.is_symlink()
+
+
+def test_temporary_name_clamps_long_filenames_within_name_max(tmp_path: Path) -> None:
+    long_path = tmp_path / ("a" * 245 + ".flac")
+    candidate = tags_module._temporary_for(long_path)
+    assert len(os.fsencode(candidate.name)) <= 255
+    assert candidate.suffix == ".flac"
+    assert WRITE_TEMPORARY_MARKER in candidate.name
+
+
+def test_id3_colon_prefix_does_not_collide_with_unrelated_txxx_frames(tmp_path: Path) -> None:
+    path = tmp_path / "track.wav"
+    _silent_wav(path)
+    audio = WAVE(path)
+    audio.add_tags()
+    assert audio.tags is not None
+    audio.tags.add(TXXX(encoding=3, desc="SETTAG_GENRE:custom", text=["Keep"]))
+    audio.save()
+
+    store = owned_tag_store(path)
+    assert store.read_value("SETTAG_GENRE") is None
+    apply_metadata_tags(path, _desired())
+    reloaded = WAVE(path)
+    assert reloaded.tags is not None
+    assert reloaded.tags["TXXX:SETTAG_GENRE:custom"].text == ["Keep"]

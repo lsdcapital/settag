@@ -253,6 +253,7 @@ class EnrichmentLoader:
         return is_sample_length(read_duration_seconds(path), tasks)
 
     def _track(self, path: Path, should_cancel: CancelCallback) -> PlannedWrite | None:
+        path = path.expanduser().resolve()
         notes: list[str] = []
         source_sha256 = sha256_file(path)
         store = owned_tag_store(path)
@@ -261,7 +262,7 @@ class EnrichmentLoader:
         history = self.state_store.load_enrichment(
             path, owned=file_owned, identity_sha256=identity_hash
         )
-        item, stale_tasks = self._current_audio(path)
+        item, stale_tasks = self._current_audio(path, source_sha256=source_sha256, store=store)
         if item is None:
             known = self._known_audio_failure(path)
             if self.skip_failing and known is not None and known.keeps_failing:
@@ -336,20 +337,24 @@ class EnrichmentLoader:
             assert record is not None
             catalog_info = record["catalog"]
             if item is None:
-                stat = path.stat()
-                item = PlannedWrite(
-                    path=path.resolve(),
-                    source_sha256=sha256_file(path),
-                    source_size=stat.st_size,
-                    source_mtime_ns=stat.st_mtime_ns,
-                    file_genre=store.genre_state().standard,
-                    evidence=task_evidence_from_owned(current).get("genre", ()),
-                    selected=(),
-                    desired=current,
-                    metadata_format=store.format_name,
-                    owned_changes=(),
-                    source_owned_sha256=sha256_json(file_owned),
-                )
+                if catalog_info.get("status") == "matched":
+                    stat = path.stat()
+                    current_sha = sha256_file(path)
+                    if current_sha != source_sha256:
+                        raise ValueError("File changed during enrichment; run again")
+                    item = PlannedWrite(
+                        path=path,
+                        source_sha256=current_sha,
+                        source_size=stat.st_size,
+                        source_mtime_ns=stat.st_mtime_ns,
+                        file_genre=store.genre_state().standard,
+                        evidence=task_evidence_from_owned(current).get("genre", ()),
+                        selected=(),
+                        desired=current,
+                        metadata_format=store.format_name,
+                        owned_changes=(),
+                        source_owned_sha256=sha256_json(file_owned),
+                    )
             else:
                 item = replace(
                     item, desired={**item.desired, "SETTAG_BEATPORT": current["SETTAG_BEATPORT"]}
@@ -477,7 +482,11 @@ class EnrichmentLoader:
         )
 
     def _current_audio(
-        self, path: Path
+        self,
+        path: Path,
+        *,
+        source_sha256: str | None = None,
+        store: object | None = None,
     ) -> tuple[PlannedWrite | None, tuple[AnalysisTask, ...] | None]:
         """Current audio evidence as a plan, or None and the tasks that must run again.
 
@@ -486,15 +495,17 @@ class EnrichmentLoader:
         """
         if self.expected_model_ids is None or self.expected_config is None:
             return None, None
+        resolved = path.expanduser().resolve()
         metadata = inspect_track(
-            path,
+            resolved,
             expected_model_ids=self.expected_model_ids,
             expected_config_sha256=str(self.expected_config["sha256"]),
             expected_config=self.expected_config,
             state_store=self.state_store,
         )
-        cached = self.cached_audio(path) if self.cached_audio is not None else None
-        if cached is not None and cached.source_sha256 == sha256_file(path):
+        file_sha = source_sha256 if source_sha256 is not None else sha256_file(resolved)
+        cached = self.cached_audio(resolved) if self.cached_audio is not None else None
+        if cached is not None and cached.source_sha256 == file_sha:
             provenance = read_task_provenance(cached.desired)
             if all(
                 read_task_provenance_status(
@@ -510,18 +521,23 @@ class EnrichmentLoader:
                 return replace(cached, source_owned_sha256=sha256_json(metadata.owned)), None
         if metadata.status != "current":
             return None, metadata.tasks_to_analyze
-        before = path.stat()
+        before = resolved.stat()
         evidence = task_evidence_from_owned(metadata.owned).get("genre", ())
+        format_name = (
+            getattr(store, "format_name", None)
+            if store is not None
+            else owned_tag_store(resolved).format_name
+        )
         return PlannedWrite(
-            path=path,
-            source_sha256=sha256_file(path),
+            path=resolved,
+            source_sha256=file_sha,
             source_size=before.st_size,
             source_mtime_ns=before.st_mtime_ns,
             file_genre=metadata.genre_state.standard,
             evidence=evidence,
             selected=tuple(select_predictions(evidence, top=self.top, threshold=self.threshold)),
             desired=metadata.owned,
-            metadata_format=owned_tag_store(path).format_name,
+            metadata_format=str(format_name),
             owned_changes=(),
             source_owned_sha256=sha256_json(metadata.owned),
         ), None

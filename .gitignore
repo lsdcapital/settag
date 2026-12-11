@@ -10,7 +10,7 @@ analysis.jsonl
 models/
 dist/
 .conductor/
-.context/model-eval/
+.context/
 
 # site/ carries its own ignore file for build output; these are belt-and-braces
 # so a stray node_modules can never reach the sdist.

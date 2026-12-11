@@ -297,12 +297,15 @@ Press `Space` to check or uncheck the highlighted track.
 While background analysis continues, review, genre editing, plan saving, and
 writing operate on the completed snapshot only. The in-flight track cannot
 enter a write until its analysis plan is complete.
-When a newly analyzed track has no conventional genre, SetTag visibly stages
-the standard-genre suggestion there by default. It never replaces
-a non-empty genre automatically. Use `E` to change the staged value or clear it
-to preserve the empty genre; the `before → after` value remains visible in the
-list and inspector. If no candidate clears the review cutoff, the genre remains
-empty.
+When a newly analyzed track has a fresh, verified Beatport match, SetTag visibly
+stages the supplied Beatport genre(s) by default (keeping an existing genre
+first when Beatport also supplies it). Without a verified Beatport match,
+SetTag stages the audio-model suggestion only when the conventional genre is
+empty and never replaces a non-empty genre automatically. Manual genre choices
+are always preserved, and nothing is written until you confirm `W`. Use `E` to
+change the staged value or clear it; the `before → after` value remains visible
+in the list and inspector. If no candidate clears the review cutoff and there
+is no Beatport match, an empty genre remains empty.
 
 The automatic default and the editor's `Use suggestion` action remove only the
 Discogs parent prefix, preserving the model's detailed genre:
@@ -332,7 +335,7 @@ analysis batch before pressing `Q`.
 
 The app saves each completed analysis and staged genre edit to a small local
 SQLite workbench. If you quit before writing, opening the same track or
-directory opens in the library and shows the saved result as `Ready · date`.
+directory opens in the library and shows the saved result as **Ready to review**.
 The model is not rerun. Press `V` to review saved results, or select a ready
 track in the library to reanalyze it deliberately.
 
@@ -555,11 +558,12 @@ key on, and the `SETTAG_PROVENANCE` record are specified once, in
 [DESIGN.md](DESIGN.md#settag-evidence-contract).
 
 The standard genre is not part of the SetTag namespace. For newly analyzed
-tracks where it is empty, the app stages the standard-genre
-suggestion by default; the user can edit or opt out before confirming the
-write. Title, artist, album, artwork, duplicate fields, and metadata owned by
-other software are preserved. Comments and other hygiene fields are preserved
-unless the user explicitly checks their removal in the separate hygiene review.
+tracks, a fresh verified Beatport match stages its catalog genre(s) by default,
+while audio-model suggestions only fill an empty genre; the user can edit or
+opt out before confirming the write. Title, artist, album, artwork, duplicate
+fields, and metadata owned by other software are preserved. Comments and other
+hygiene fields are preserved unless the user explicitly checks their removal in
+the separate hygiene review.
 
 Before any batch write, SetTag verifies for every included track:
 
@@ -783,9 +787,9 @@ For a reproducible local comparison with MuQ, see the
 PyTorch environment and produces neighbour lists and blinded listening playlists.
 MuQ is experimental and is not an analysis backend in the normal SetTag workflow.
 
-### One enrichment workflow
+## Combined enrichment workflow
 
-Open SetTag as usual and press **R — Enrich** on selected tracks. SetTag checks
+Open SetTag as usual and press **R — Analyze** on selected tracks. SetTag checks
 Beatport, reuses current audio evidence and runs audio analysis when needed. Review
 the combined result and write it through the existing verified, undoable workflow.
 Fresh, verified Beatport matches take priority over existing genres. The app stages
@@ -823,7 +827,7 @@ given. Editing the file, or changing SetTag, its models, or the evidence setting
 gives it a fresh try. A missing model or a quit is not counted against any file.
 
 A sample, a clip shorter than the 30 s the genre model reads, is not a failure.
-The library marks it **Sample** and never offers it for analysis, and `--no-tui`
+The library marks it **Too short** and never offers it for analysis, and `--no-tui`
 runs list it under "Samples skipped" rather than as an error.
 
 A track that takes far longer than analysis needs (two minutes plus one second per

@@ -5,6 +5,7 @@ from pathlib import Path
 
 from test_tui import _analysis_batch, _metadata_track, _silent_wav
 
+from settag.freshness import ENRICHMENT_SCHEMA, EnrichmentState
 from settag.policy import Prediction, library_cutoffs
 from settag.state import AudioFailure
 from settag.tui.entries import TrackEntry
@@ -109,3 +110,31 @@ def test_library_details_say_the_cutoff_is_genre_only_once_moods_rank(tmp_path: 
     lines = metadata_inspector(entry, context=context)
 
     assert "Candidates · genre cutoff ≥ 0.10 · top 5" in lines
+
+
+def test_library_summary_shows_sqlite_beatport_checked_date(tmp_path: Path) -> None:
+    path = tmp_path / "track.wav"
+    _silent_wav(path)
+    enrichment = EnrichmentState(
+        record={
+            "schema": ENRICHMENT_SCHEMA,
+            "audio": "complete",
+            "catalog": {
+                "status": "no_match",
+                "checked_at": 1_785_024_000.0,  # 2026-07-25 UTC
+                "identity_sha256": "id-1",
+            },
+        },
+        evidence=None,
+    )
+    metadata = replace(
+        _metadata_track(path),
+        status="current",
+        catalog_identity_sha256="id-1",
+        enrichment=enrichment,
+    )
+    entry = TrackEntry(path=path, metadata=metadata)
+
+    lines = metadata_inspector(entry, context=CONTEXT)
+    summary = lines[: lines.index(MORE_DETAIL)]
+    assert any("Beatport checked" in line for line in summary)

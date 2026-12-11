@@ -175,7 +175,14 @@ class ReviewTree(Tree[NodeKey]):
         if not specs:
             self.root.add_leaf("Nothing to change.")
         self.root.expand()
-        target = self.nodes.get(previous) if previous is not None else None
+        target: TreeNode[NodeKey] | None = None
+        if not preserve_view and preferred_index is not None:
+            if previous is not None and previous[0] == preferred_index:
+                target = self.nodes.get(previous)
+            if target is None:
+                target = self.nodes.get((preferred_index, "track"))
+        if target is None and previous is not None:
+            target = self.nodes.get(previous)
         if target is None and preferred_index is not None:
             target = self.nodes.get((preferred_index, "track"))
         if target is None:

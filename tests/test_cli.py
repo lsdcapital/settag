@@ -1032,8 +1032,8 @@ def test_compact_plan_is_human_readable_and_applies_after_one_confirmation(
     assert analyzed == 0
     assert "Review plan created" in analyze_stderr
     assert "Tracks analyzed:  1" in analyze_stderr
-    assert f"Preview: uv run settag preview {plan_path}" in analyze_stderr
-    assert f"Apply:   uv run settag apply {plan_path}" in analyze_stderr
+    assert f"Preview: settag preview {plan_path}" in analyze_stderr
+    assert f"Apply:   settag apply {plan_path}" in analyze_stderr
     assert plan_text.startswith(f'{{"schema":"{PLAN_SCHEMA}","path":')
     assert "predictions" not in plan
     assert plan["file_genre"] == []
@@ -1114,7 +1114,7 @@ def test_preview_renders_a_saved_plan_without_external_json_tools_or_writing(
     assert "Enrichment evidence (7 internal field changes)" in captured.out
     assert "Genre labels: 0 → 2" in captured.out
     assert "This preview reads only the saved plan" in captured.out
-    assert f"uv run settag apply {plan_path}" in captured.out
+    assert f"settag apply {plan_path}" in captured.out
     assert WAVE(path).tags is None
 
 
@@ -1308,7 +1308,7 @@ def _apply_one_track(tmp_path: Path, *, genre: tuple[str, ...] = ("Deep House",)
 def test_undo_list_is_empty_before_anything_is_written(capsys) -> None:
     assert main(["undo", "--list"]) == 0
 
-    assert "No SetTag writes have been journaled yet." in capsys.readouterr().err
+    assert "No SetTag writes have been journaled yet." in capsys.readouterr().out
 
 
 def test_undo_reports_nothing_to_undo_before_anything_is_written(capsys) -> None:
@@ -1322,7 +1322,7 @@ def test_a_cli_write_is_listed_and_can_be_undone(tmp_path: Path, capsys) -> None
     capsys.readouterr()
 
     assert main(["undo", "--list"]) == 0
-    listing = capsys.readouterr().err
+    listing = capsys.readouterr().out
     assert "1 track, 1 file genre edit" in listing
 
     assert main(["undo", "--yes"]) == 0
@@ -1706,3 +1706,13 @@ def test_offline_makes_no_beatport_requests(
 
     assert result == 0
     assert offline_flags == [expected]
+
+
+def test_normalize_argv_does_not_treat_option_values_as_subcommands() -> None:
+    assert _normalize_argv(["~/Music", "--model-dir", "models"]) == [
+        "run",
+        "~/Music",
+        "--model-dir",
+        "models",
+    ]
+    assert _normalize_argv(["models", "status"]) == ["models", "status"]

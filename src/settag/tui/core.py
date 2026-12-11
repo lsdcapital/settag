@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -959,6 +960,23 @@ class SetTagAppCore(App[TuiOutcome]):
                 max_workers=1, thread_name_prefix="settag-edit-save"
             )
         self._edit_saver.submit(self._save_edit, item)
+
+    def _flush_edit_saves(self) -> None:
+        """Wait for queued background genre-edit saves before mutating the workbench."""
+        saver = self._edit_saver
+        if saver is None:
+            return
+        with suppress(RuntimeError):
+            saver.submit(lambda: None).result()
+
+    def _shutdown_edit_saver(self) -> None:
+        saver = self._edit_saver
+        if saver is not None:
+            self._edit_saver = None
+            saver.shutdown(wait=True)
+
+    def on_unmount(self) -> None:
+        self._shutdown_edit_saver()
 
     def _save_edit(self, item: PlannedWrite) -> None:
         error = self._persist_item(item)

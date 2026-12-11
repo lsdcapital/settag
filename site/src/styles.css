@@ -154,14 +154,11 @@ a:hover {
   animation: reveal-app 0.6s cubic-bezier(0.2, 0.7, 0.3, 1) both;
 }
 
+.product-shot picture,
 .product-shot img {
   display: block;
   width: 100%;
   height: auto;
-}
-
-.product-shot .product-shot__narrow {
-  display: none;
 }
 
 .product-shot figcaption {
@@ -176,16 +173,6 @@ a:hover {
   from {
     opacity: 0.94;
     transform: translateY(0.5rem);
-  }
-}
-
-@media (max-width: 38rem) {
-  .product-shot .product-shot__wide {
-    display: none;
-  }
-
-  .product-shot .product-shot__narrow {
-    display: block;
   }
 }
 

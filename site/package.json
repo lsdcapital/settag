@@ -16,7 +16,9 @@
     "format:check": "oxfmt --check .",
     "update": "pnpm up -i -L",
     "whoami": "doppler run --project settag --config prod -- wrangler whoami",
-    "deploy": "pnpm run build && doppler run --project settag --config prod -- wrangler deploy"
+    "verify:prerender": "test -f dist/client/index.html && grep -aq 'Audio never leaves the machine.' dist/client/index.html",
+    "deploy:built": "doppler run --project settag --config prod -- wrangler deploy",
+    "deploy": "pnpm run build && pnpm run verify:prerender && pnpm run deploy:built"
   },
   "dependencies": {
     "@tanstack/react-router": "^1.171.0",

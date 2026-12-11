@@ -15,11 +15,12 @@ import json
 import os
 import sqlite3
 import sys
-from collections.abc import Callable, Sequence
-from contextlib import closing, suppress
+from collections.abc import Callable, Generator, Sequence
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from settag.plans import (
@@ -54,10 +55,10 @@ def default_journal_db() -> Path:
         base = Path.home() / "Library" / "Application Support"
     elif os.name == "nt":
         configured = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
-        base = Path(configured) if configured else Path.home() / "AppData" / "Local"
+        base = Path(configured).expanduser() if configured else Path.home() / "AppData" / "Local"
     else:
         configured = os.environ.get("XDG_DATA_HOME")
-        base = Path(configured) if configured else Path.home() / ".local" / "share"
+        base = Path(configured).expanduser() if configured else Path.home() / ".local" / "share"
     return (base / "settag" / "journal.sqlite3").resolve()
 
 
@@ -203,8 +204,8 @@ class JournalBatch:
 
 
 class WriteJournal:
-    def __init__(self, path: Path = DEFAULT_JOURNAL_DB, *, clock: Clock = system_clock) -> None:
-        self.path = path.expanduser().resolve()
+    def __init__(self, path: Path | None = None, *, clock: Clock = system_clock) -> None:
+        self.path = (path if path is not None else default_journal_db()).expanduser().resolve()
         self.clock = clock
 
     def record(self, batch_id: str, entry: WriteRecord) -> None:
@@ -220,7 +221,7 @@ class WriteJournal:
         # untouched and be silently dropped by the write loop, so the user would never
         # learn that a write it just made cannot be undone.
         try:
-            with closing(self._connect()) as connection, connection:
+            with self._write_transaction() as connection:
                 # rowcount distinguishes the first entry of a new batch from later ones,
                 # which is where retention is enforced: once per batch rather than once
                 # per file.
@@ -263,31 +264,41 @@ class WriteJournal:
         """Return the most recent batches, newest first."""
         if limit < 1:
             return ()
-        with closing(self._connect()) as connection:
-            rows = connection.execute(
-                """
-                SELECT batch_id, started_at, reverted_at
-                FROM write_batches
-                ORDER BY started_at DESC, rowid DESC
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
-            return tuple(self._listed_batch(connection, row) for row in rows)
+        try:
+            with closing(self._connect()) as connection:
+                rows = connection.execute(
+                    """
+                    SELECT batch_id, started_at, reverted_at
+                    FROM write_batches
+                    ORDER BY started_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+                return tuple(self._listed_batch(connection, row) for row in rows)
+        except (sqlite3.Error, OSError) as error:
+            raise JournalError(
+                f"Could not read SetTag write journal {self.path}: {error}"
+            ) from error
 
     def batch(self, batch_id: str) -> JournalBatch | None:
-        with closing(self._connect()) as connection:
-            row = connection.execute(
-                """
-                SELECT batch_id, started_at, reverted_at
-                FROM write_batches
-                WHERE batch_id = ?
-                """,
-                (batch_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            return self._batch_from_row(row, self._entries(connection, batch_id))
+        try:
+            with closing(self._connect()) as connection:
+                row = connection.execute(
+                    """
+                    SELECT batch_id, started_at, reverted_at
+                    FROM write_batches
+                    WHERE batch_id = ?
+                    """,
+                    (batch_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                return self._batch_from_row(row, self._entries(connection, batch_id))
+        except (sqlite3.Error, OSError) as error:
+            raise JournalError(
+                f"Could not read SetTag write journal {self.path}: {error}"
+            ) from error
 
     def latest(self) -> JournalBatch | None:
         batches = self.recent(limit=1)
@@ -298,11 +309,16 @@ class WriteJournal:
         return batches[0]
 
     def mark_reverted(self, batch_id: str) -> None:
-        with closing(self._connect()) as connection, connection:
-            connection.execute(
-                "UPDATE write_batches SET reverted_at = ? WHERE batch_id = ?",
-                (_timestamp(self.clock()), batch_id),
-            )
+        try:
+            with self._write_transaction() as connection:
+                connection.execute(
+                    "UPDATE write_batches SET reverted_at = ? WHERE batch_id = ?",
+                    (_timestamp(self.clock()), batch_id),
+                )
+        except (sqlite3.Error, OSError) as error:
+            raise JournalError(
+                f"Could not update SetTag write journal {self.path}: {error}"
+            ) from error
 
     def prune(self, days: int = DEFAULT_RETENTION_DAYS, *, keep: str | None = None) -> int:
         """Drop batches older than the retention window. Returns batches removed.
@@ -312,26 +328,34 @@ class WriteJournal:
         delete the very write it just recorded.
         """
         cutoff = _timestamp(self.clock() - timedelta(days=days))
-        with closing(self._connect()) as connection, connection:
-            batch_ids = [
-                str(row["batch_id"])
-                for row in connection.execute(
-                    "SELECT batch_id FROM write_batches WHERE started_at < ? AND batch_id IS NOT ?",
-                    (cutoff, keep),
-                )
-            ]
-            if not batch_ids:
-                return 0
-            placeholders = ",".join("?" for _ in batch_ids)
-            connection.execute(
-                f"DELETE FROM write_entries WHERE batch_id IN ({placeholders})",
-                tuple(batch_ids),
-            )
-            connection.execute(
-                f"DELETE FROM write_batches WHERE batch_id IN ({placeholders})",
-                tuple(batch_ids),
-            )
-        return len(batch_ids)
+        try:
+            with self._write_transaction() as connection:
+                batch_ids = [
+                    str(row["batch_id"])
+                    for row in connection.execute(
+                        "SELECT batch_id FROM write_batches "
+                        "WHERE started_at < ? AND batch_id IS NOT ?",
+                        (cutoff, keep),
+                    )
+                ]
+                if not batch_ids:
+                    return 0
+                for start in range(0, len(batch_ids), 400):
+                    chunk = tuple(batch_ids[start : start + 400])
+                    placeholders = ",".join("?" for _ in chunk)
+                    connection.execute(
+                        f"DELETE FROM write_entries WHERE batch_id IN ({placeholders})",
+                        chunk,
+                    )
+                    connection.execute(
+                        f"DELETE FROM write_batches WHERE batch_id IN ({placeholders})",
+                        chunk,
+                    )
+            return len(batch_ids)
+        except (sqlite3.Error, OSError) as error:
+            raise JournalError(
+                f"Could not prune SetTag write journal {self.path}: {error}"
+            ) from error
 
     def _entries(self, connection: sqlite3.Connection, batch_id: str) -> tuple[WriteRecord, ...]:
         rows = connection.execute(
@@ -373,10 +397,27 @@ class WriteJournal:
             raise JournalError(f"Invalid journal entry in {location}: {error}") from error
         return write_record_from_record(value, location=location)
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _write_transaction(self) -> Generator[sqlite3.Connection, None, None]:
+        connection = self._connect(isolation_level=None)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield connection
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+            else:
+                connection.execute("COMMIT")
+        finally:
+            connection.close()
+
+    def _connect(
+        self, *, isolation_level: Literal["DEFERRED", "EXCLUSIVE", "IMMEDIATE"] | None = "DEFERRED"
+    ) -> sqlite3.Connection:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            connection = sqlite3.connect(self.path, timeout=10)
+            connection = sqlite3.connect(self.path, timeout=10, isolation_level=isolation_level)
             connection.row_factory = sqlite3.Row
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
             if version > JOURNAL_SCHEMA_VERSION:
@@ -385,32 +426,42 @@ class WriteJournal:
                     f"Write journal schema {version} is newer than "
                     f"this SetTag supports ({JOURNAL_SCHEMA_VERSION}): {self.path}"
                 )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS write_batches (
-                    batch_id TEXT PRIMARY KEY,
-                    started_at TEXT NOT NULL,
-                    reverted_at TEXT
+            existing_tables = {
+                str(row[0])
+                for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            }
+            has_schema = version == JOURNAL_SCHEMA_VERSION and {
+                "write_batches",
+                "write_entries",
+            }.issubset(existing_tables)
+            if not has_schema:
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS write_batches (
+                        batch_id TEXT PRIMARY KEY,
+                        started_at TEXT NOT NULL,
+                        reverted_at TEXT
+                    )
+                    """
                 )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS write_entries (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    batch_id TEXT NOT NULL,
-                    path TEXT NOT NULL,
-                    record_json TEXT NOT NULL,
-                    written_at TEXT NOT NULL
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS write_entries (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        batch_id TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        record_json TEXT NOT NULL,
+                        written_at TEXT NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS write_entries_batch ON write_entries(batch_id)"
-            )
-            if version < JOURNAL_SCHEMA_VERSION:
-                connection.execute(f"PRAGMA user_version = {JOURNAL_SCHEMA_VERSION}")
-            connection.commit()
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS write_entries_batch ON write_entries(batch_id)"
+                )
+                if version < JOURNAL_SCHEMA_VERSION:
+                    connection.execute(f"PRAGMA user_version = {JOURNAL_SCHEMA_VERSION}")
+                if isolation_level is not None:
+                    connection.commit()
             return connection
         except (OSError, sqlite3.Error) as error:
             raise JournalError(

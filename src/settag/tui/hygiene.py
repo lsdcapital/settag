@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from rich.text import Text
@@ -34,7 +34,6 @@ from settag.hygiene import (
     HygieneSummary,
     HygieneTrack,
     PartialHygieneWriteError,
-    PreparedHygiene,
     apply_hygiene,
     inspect_hygiene_paths,
     plan_hygiene_track,
@@ -127,7 +126,6 @@ class HygieneApp(App[TuiOutcome]):
         self._track_nodes: dict[Path, TreeNode[int | Path]] = {}
         self.busy = batch is None and not self.choosing_tool
         self._pending: tuple[HygienePlan, ...] = ()
-        self._pending_prepared: tuple[PreparedHygiene, ...] = ()
         if batch is not None:
             self._rebuild_rows(select_all=True)
         self.sub_title = "Choose a hygiene tool" if self.choosing_tool else self._scan_label
@@ -547,7 +545,6 @@ class HygieneApp(App[TuiOutcome]):
             item = self._current_item()
             if item is not None:
                 self._update_inspector(item)
-            self.call_after_refresh(self.query_one("#inspector-scroll", VerticalScroll).focus)
         else:
             self.query_one(HygieneTree).focus()
 
@@ -581,26 +578,20 @@ class HygieneApp(App[TuiOutcome]):
     @work(thread=True, exclusive=True, group="hygiene-preflight", exit_on_error=False)
     def _preflight_for_confirmation(self, plans: tuple[HygienePlan, ...]) -> None:
         try:
-            prepared = preflight_hygiene(plans)
+            preflight_hygiene(plans)
             summary = summarize_hygiene(plans)
         except Exception as error:
             self.call_from_thread(self._failed, "Hygiene check failed", str(error))
             return
-        self.call_from_thread(self._show_confirmation, prepared, summary)
+        self.call_from_thread(self._show_confirmation, summary)
 
-    def _show_confirmation(
-        self,
-        prepared: tuple[PreparedHygiene, ...],
-        summary: HygieneSummary,
-    ) -> None:
-        self._pending_prepared = prepared
+    def _show_confirmation(self, summary: HygieneSummary) -> None:
         self.push_screen(ConfirmWriteScreen(summary), self._confirmed)
 
     def _confirmed(self, confirmed: bool | None) -> None:
         if not confirmed:
             self.busy = False
             self._pending = ()
-            self._pending_prepared = ()
             self._update_status("Cleanup cancelled; nothing changed")
             return
         self._update_status("Rechecking files before cleanup…")
@@ -635,8 +626,19 @@ class HygieneApp(App[TuiOutcome]):
         self.call_from_thread(self._complete, written, refreshed, recorder, rescan_error)
 
     def _rescan(self) -> tuple[HygieneBatch | None, str | None]:
+        self.call_from_thread(self._update_status, "Rescanning cleaned metadata…")
+        scan = self.scan or "metadata"
         try:
-            return inspect_hygiene_paths(self.paths, scan=self.scan or "metadata"), None
+            if scan == "all" and self.batch is not None:
+                # Tag cleanup never modifies audio payloads, so reuse existing duplicate groups
+                # instead of re-hashing every file's audio from scratch.
+                meta = inspect_hygiene_paths(self.paths, scan="metadata")
+                return replace(
+                    meta,
+                    scan="all",
+                    duplicate_groups=self.batch.duplicate_groups,
+                ), None
+            return inspect_hygiene_paths(self.paths, scan=scan), None
         except Exception as error:
             return None, (
                 f"The library could not be rescanned ({type(error).__name__}: {error}). "
@@ -661,7 +663,6 @@ class HygieneApp(App[TuiOutcome]):
         self._rebuild_rows(select_all=False)
         self.busy = False
         self._pending = ()
-        self._pending_prepared = ()
         message = f"Cleaned and verified {written} file{'s' if written != 1 else ''}."
         if recorder.error is not None:
             self.notify(recorder.error, severity="warning", timeout=8)
@@ -684,7 +685,6 @@ class HygieneApp(App[TuiOutcome]):
         self._rebuild_rows(select_all=False)
         self.busy = False
         self._pending = ()
-        self._pending_prepared = ()
         self._rebuild_tree()
         if journal_error is not None:
             self.notify(journal_error, severity="warning", timeout=8)
@@ -695,8 +695,11 @@ class HygieneApp(App[TuiOutcome]):
     def _failed(self, title: str, message: str) -> None:
         self.busy = False
         self._pending = ()
-        self._pending_prepared = ()
-        self._update_status("Nothing was changed")
+        if self.batch is None:
+            self._show_tool_choice(True)
+            self._update_status("Scan failed; choose a tool to try again")
+        else:
+            self._update_status("Nothing was changed")
         self.push_screen(ErrorScreen(title, message))
 
     def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
@@ -704,11 +707,11 @@ class HygieneApp(App[TuiOutcome]):
         if event.state != WorkerState.ERROR:
             return
         error = event.worker.error
-        title = (
-            "Cleanup stopped unexpectedly"
-            if event.worker.group == "hygiene-write"
-            else "Scan stopped unexpectedly"
-        )
+        titles = {
+            "hygiene-write": "Cleanup stopped unexpectedly",
+            "hygiene-preflight": "Hygiene check stopped unexpectedly",
+        }
+        title = titles.get(event.worker.group, "Scan stopped unexpectedly")
         self._failed(title, f"{type(error).__name__}: {error}")
 
     async def action_quit(self) -> None:

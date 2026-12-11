@@ -84,3 +84,18 @@ def test_catalog_lookups_are_online_unless_configured_offline(tmp_path: Path) ->
     path.write_text('[catalog]\noffline = "yes"\n', encoding="utf-8")
     with pytest.raises(ConfigError, match=r"catalog\.offline"):
         load_config(path)
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "[analisys]\ntasks = ['genre']\n",
+        '[analysis]\nsample = "full"\n',
+        "[catalog]\nenabled = false\n",
+    ],
+)
+def test_unknown_config_sections_or_keys_are_rejected(tmp_path: Path, contents: str) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(contents, encoding="utf-8")
+    with pytest.raises(ConfigError, match="unknown"):
+        load_config(path)

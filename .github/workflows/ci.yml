@@ -18,13 +18,19 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         # Every version requires-python claims. 3.14 matters most: it is the
         # only one that resolves the separate essentia-tensorflow cp314 build.
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        include:
+          # Exercise macOS-only data-safety code (F_FULLFSYNC, xattrs, creation
+          # dates) and macOS essentia-tensorflow wheel resolution in CI.
+          - os: macos-latest
+            python-version: "3.12"
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -34,7 +40,7 @@ jobs:
         with:
           enable-cache: true
           prune-cache: true
-          cache-suffix: py${{ matrix.python-version }}
+          cache-suffix: ${{ matrix.os }}-py${{ matrix.python-version }}
 
       - name: Install dependencies
         run: uv sync --group dev --python ${{ matrix.python-version }}
@@ -75,19 +81,28 @@ jobs:
       - name: Build
         run: uv build --python 3.12
 
-      - name: Smoke-test the built wheel
+      - name: Smoke-test the built wheel and sdist
         run: |
           package_version="$(uv run --python 3.12 python -c 'import settag; print(settag.__version__)')"
-          test -f "dist/settag-${package_version}.tar.gz"
-          test -f "dist/settag-${package_version}-py3-none-any.whl"
+          sdist="dist/settag-${package_version}.tar.gz"
+          wheel="dist/settag-${package_version}-py3-none-any.whl"
+          test -f "${sdist}"
+          test -f "${wheel}"
+          # Verify internal repo directories did not leak into the sdist.
+          ! tar -tzf "${sdist}" | grep -E '/(site|scripts|docs)/|/TODO\.md$'
           uv venv /tmp/smoke --python 3.12
-          uv pip install \
-            --python /tmp/smoke/bin/python \
-            "dist/settag-${package_version}-py3-none-any.whl"
+          uv pip install --python /tmp/smoke/bin/python "${wheel}"
           cd /tmp
           reported="$(/tmp/smoke/bin/settag --version)"
           echo "installed wheel reports: ${reported}"
           case "${reported}" in
             *"${package_version}"*) ;;
             *) echo "settag --version did not report ${package_version}" >&2; exit 1 ;;
+          esac
+          uv venv /tmp/smoke-sdist --python 3.12
+          uv pip install --python /tmp/smoke-sdist/bin/python "${GITHUB_WORKSPACE}/${sdist}"
+          reported_sdist="$(/tmp/smoke-sdist/bin/settag --version)"
+          case "${reported_sdist}" in
+            *"${package_version}"*) ;;
+            *) echo "sdist settag --version did not report ${package_version}" >&2; exit 1 ;;
           esac

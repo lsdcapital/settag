@@ -164,3 +164,28 @@ def test_untagged_digest_ignores_the_id3_chunk(tmp_path: Path) -> None:
     tags.save(path)
 
     assert sha256_untagged(path) == before
+
+
+def test_truncated_recognized_containers_fall_back_to_whole_file_hash(tmp_path: Path) -> None:
+    mp4_a = tmp_path / "a.m4a"
+    mp4_b = tmp_path / "b.m4a"
+    mp4_a.write_bytes(b"\x00\x00\x00\x10ftypM4A \x00\x00\x00\x00")
+    mp4_b.write_bytes(b"\x00\x00\x00\x10ftypmp42\x00\x00\x00\x00")
+
+    assert sha256_audio(mp4_a) == sha256_file(mp4_a)
+    assert sha256_audio(mp4_b) == sha256_file(mp4_b)
+    assert sha256_audio(mp4_a) != sha256_audio(mp4_b)
+
+
+def test_untagged_digest_frames_chunk_names_and_empty_chunks(tmp_path: Path) -> None:
+    path = tmp_path / "track.wav"
+    _silent_wav(path)
+    with path.open("ab") as handle:
+        handle.write(b"cue " + struct.pack("<I", 0))
+    before = sha256_untagged(path)
+
+    data = bytearray(path.read_bytes())
+    data[-8:-4] = b"LIST"
+    path.write_bytes(bytes(data))
+
+    assert sha256_untagged(path) != before

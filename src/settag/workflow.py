@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from settag.freshness import (
     EnrichmentState,
@@ -47,7 +49,6 @@ from settag.tags import (
     apply_metadata_tags,
     build_task_owned_values,
     owned_tag_store,
-    plan_hygiene_tags,
     plan_owned_tags,
     plan_standard_genres,
     read_duration_seconds,
@@ -702,8 +703,12 @@ def inspect_track(
             enrichment=enrichment,
         )
 
-    has_settag_metadata = any(values is not None for values in owned.values())
-    if not has_settag_metadata:
+    has_audio_metadata = any(
+        values is not None
+        for key, values in owned.items()
+        if key not in {"SETTAG_BEATPORT", "SETTAG_ENRICHMENT"}
+    )
+    if not has_audio_metadata:
         return MetadataTrack(
             path=path,
             genre_state=genre_state,
@@ -938,23 +943,23 @@ def apply_prepared(
 
 def _record_write(prepared: PreparedWrite, on_write: WriteCallback) -> None:
     item = prepared.item
-    stat = item.path.stat()
-    record = WriteRecord(
-        path=item.path,
-        metadata_format=item.metadata_format,
-        owned_before=dict(prepared.owned_before),
-        owned_after=dict(item.desired),
-        standard_before=prepared.genre_state.standard,
-        standard_after=item.target_file_genre,
-        sha256_before=item.source_sha256,
-        size_after=stat.st_size,
-        mtime_ns_after=stat.st_mtime_ns,
-        written_at=utc_now(),
-    )
     # The file was already written and verified. Losing the journal entry must
     # never be reported as a failed write; recorders surface their own storage
     # failures through BatchRecorder.error.
     with suppress(Exception):
+        stat = item.path.stat()
+        record = WriteRecord(
+            path=item.path,
+            metadata_format=item.metadata_format,
+            owned_before=dict(prepared.owned_before),
+            owned_after=dict(item.desired),
+            standard_before=prepared.genre_state.standard,
+            standard_after=item.target_file_genre,
+            sha256_before=item.source_sha256,
+            size_after=stat.st_size,
+            mtime_ns_after=stat.st_mtime_ns,
+            written_at=utc_now(),
+        )
         on_write(record)
 
 
@@ -995,19 +1000,19 @@ def _undo_blocker(entry: WriteRecord, *, force: bool) -> str | None:
     return None
 
 
-def _already_restored(entry: WriteRecord) -> bool:
+def _already_restored(entry: WriteRecord, store: Any | None = None) -> bool:
     try:
-        store = owned_tag_store(entry.path)
-        owned = {description: store.read_value(description) for description in OWNED_DESCRIPTIONS}
+        loaded = store if store is not None else owned_tag_store(entry.path)
+        owned = {description: loaded.read_value(description) for description in OWNED_DESCRIPTIONS}
         if owned != {description: entry.owned_before.get(description) for description in owned}:
             return False
         if (
             entry.standard_after is not None
-            and store.plan_standard_genres(entry.standard_before) is not None
+            and loaded.plan_standard_genres(entry.standard_before) is not None
         ):
             return False
         return not (
-            entry.hygiene_changes and store.plan_hygiene(dict(entry.hygiene_before)).changes
+            entry.hygiene_changes and loaded.plan_hygiene(dict(entry.hygiene_before)).changes
         )
     except Exception:
         return False
@@ -1034,24 +1039,26 @@ def apply_undo(
     completed = 0
     try:
         for entry in entries:
-            blocker = _undo_blocker(entry, force=force)
-            if blocker is not None:
-                raise RuntimeError(f"Cannot restore {entry.path}: {blocker}")
+            if not entry.path.is_file():
+                raise RuntimeError(f"Cannot restore {entry.path}: file is missing")
+            store = owned_tag_store(entry.path)
+            if not force:
+                loaded_stat = store.loaded_stat
+                if loaded_stat is None:
+                    raise RuntimeError(f"Cannot restore {entry.path}: file is missing")
+                if (
+                    loaded_stat.st_size != entry.size_after
+                    or loaded_stat.st_mtime_ns != entry.mtime_ns_after
+                ) and not _already_restored(entry, store):
+                    raise RuntimeError(
+                        f"Cannot restore {entry.path}: file changed after SetTag wrote it"
+                    )
             standard = entry.standard_before if entry.standard_after is not None else None
-            expected_standard_change = (
-                plan_standard_genres(entry.path, standard) if standard is not None else None
-            )
             hygiene = dict(entry.hygiene_before) if entry.hygiene_changes else None
-            expected_hygiene_plan = (
-                plan_hygiene_tags(entry.path, hygiene) if hygiene is not None else None
-            )
-            apply_metadata_tags(
-                entry.path,
+            store.apply(
                 dict(entry.owned_before),
                 standard_genres=standard,
-                expected_standard_change=expected_standard_change,
                 hygiene_values=hygiene,
-                expected_hygiene_plan=expected_hygiene_plan,
             )
             completed += 1
             if on_progress is not None:
@@ -1071,21 +1078,40 @@ def save_plan(
 ) -> Path:
     stamp = utc_now().replace("-", "").replace(":", "").replace("T", "-").removesuffix("Z")
     parent = (directory or Path.cwd()).expanduser().resolve()
-    candidate = parent / f"settag-plan-{stamp}.jsonl"
-    suffix = 2
-    while candidate.exists():
-        candidate = parent / f"settag-plan-{stamp}-{suffix}.jsonl"
-        suffix += 1
+    parent.mkdir(parents=True, exist_ok=True)
 
     records = [
         *(failure.to_record() for failure in failures),
         *(planned_write_record(item) for item in planned),
     ]
-    with candidate.open("x", encoding="utf-8") as output:
-        for record in records:
-            print(
-                json.dumps(record, ensure_ascii=False, separators=(",", ":")),
-                file=output,
-                flush=True,
+    payload = "".join(
+        f"{json.dumps(record, ensure_ascii=False, separators=(',', ':'))}\n" for record in records
+    )
+    fd, tmp_name = tempfile.mkstemp(prefix=".settag-plan-", suffix=".tmp", dir=parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        suffix = 1
+        while True:
+            name = (
+                f"settag-plan-{stamp}.jsonl"
+                if suffix == 1
+                else f"settag-plan-{stamp}-{suffix}.jsonl"
             )
-    return candidate
+            candidate = parent / name
+            try:
+                os.link(tmp_path, candidate)
+                return candidate
+            except FileExistsError:
+                suffix += 1
+            except OSError:
+                if candidate.exists():
+                    suffix += 1
+                    continue
+                os.replace(tmp_path, candidate)
+                return candidate
+    finally:
+        tmp_path.unlink(missing_ok=True)

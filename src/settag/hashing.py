@@ -11,7 +11,6 @@ CHUNK_SIZE = 1024 * 1024
 # One (offset, length) window of a file that holds audio rather than metadata.
 ByteRange = tuple[int, int]
 
-_MP4_CONTAINER_ATOMS = frozenset({b"moov", b"trak", b"mdia", b"minf", b"stbl", b"udta"})
 _ID3_CHUNKS = frozenset({b"id3 ", b"ID3 "})
 
 
@@ -97,49 +96,60 @@ def _ranges(handle: BinaryIO, size: int, *, untagged: bool) -> list[ByteRange]:
     magic = handle.read(12)
 
     if magic[:4] == b"fLaC":
-        return _flac_ranges(handle, start + 4, size)
-    if magic[:4] == b"RIFF" and magic[8:12] == b"WAVE":
-        return _chunk_ranges(
+        ranges = _flac_ranges(handle, start + 4, size)
+    elif magic[:4] == b"RIFF" and magic[8:12] == b"WAVE":
+        ranges = _chunk_ranges(
             handle,
             start + 12,
             size,
             big_endian=False,
             keep=_untagged_chunk if untagged else (b"fmt ", b"data").__contains__,
+            include_header=untagged,
         )
-    if magic[:4] == b"FORM" and magic[8:12] in (b"AIFF", b"AIFC"):
-        return _chunk_ranges(
+    elif magic[:4] == b"FORM" and magic[8:12] in (b"AIFF", b"AIFC"):
+        ranges = _chunk_ranges(
             handle,
             start + 12,
             size,
             big_endian=True,
             keep=_untagged_chunk if untagged else (b"COMM", b"SSND").__contains__,
+            include_header=untagged,
         )
-    if magic[4:8] == b"ftyp":
-        return _mp4_ranges(handle, start, size)
+    elif magic[4:8] == b"ftyp":
+        ranges = _mp4_ranges(handle, start, size)
+    else:
+        # Anything else is treated as an ID3-wrapped elementary stream, which is
+        # what an MP3 is once its tags are peeled off either end.
+        end = _before_trailers(handle, size)
+        ranges = [(start, end - start)] if end > start else []
 
-    # Anything else is treated as an ID3-wrapped elementary stream, which is
-    # what an MP3 is once its tags are peeled off either end.
-    end = _before_trailers(handle, size)
-    return [(start, end - start)] if end > start else []
+    if not ranges and size > 0:
+        return [(0, size)]
+    return ranges
 
 
 def _after_id3v2(handle: BinaryIO, size: int) -> int:
-    """Return the offset just past a leading ID3v2 tag, or 0 when there is none."""
-    handle.seek(0)
-    header = handle.read(10)
-    if len(header) < 10 or header[:3] != b"ID3":
-        return 0
-    length = _syncsafe(header[6:10])
-    # Bit 4 of the flag byte adds a ten-byte footer that is part of the tag.
-    footer = 10 if header[5] & 0x10 else 0
-    return min(size, 10 + length + footer)
+    """Return the offset just past any leading ID3v2 tags, or 0 when there is none."""
+    offset = 0
+    while offset + 10 <= size:
+        handle.seek(offset)
+        header = handle.read(10)
+        if len(header) < 10 or header[:3] != b"ID3":
+            break
+        if header[3] == 0xFF or header[4] == 0xFF or any(byte & 0x80 for byte in header[6:10]):
+            break
+        length = _syncsafe(header[6:10])
+        # Bit 4 of the flag byte adds a ten-byte footer in ID3v2.4.
+        footer = 10 if header[3] == 4 and (header[5] & 0x10) else 0
+        offset = min(size, offset + 10 + length + footer)
+    return offset
 
 
 def _before_trailers(handle: BinaryIO, size: int) -> int:
     """Return the offset where trailing metadata begins.
 
-    ID3v1, APEv2, and Lyrics3 all append themselves to the end of a stream and
-    can stack, so this peels repeatedly rather than checking once.
+    ID3v1 and APEv2 append themselves to the end of a stream and can stack,
+    so this peels repeatedly rather than checking once.
     """
     end = size
     while True:
@@ -160,10 +170,11 @@ def _peel_trailer(handle: BinaryIO, end: int) -> int:
         if footer[:8] == b"APETAGEX":
             length = int.from_bytes(footer[12:16], "little")
             flags = int.from_bytes(footer[20:24], "little")
-            # The footer counts itself; a header is present only when bit 31 is set.
-            total = length + (32 if flags & 0x80000000 else 0)
-            if 0 < total <= end:
-                return end - total
+            # The footer counts itself (at least 32 bytes); bit 31 marks a header.
+            if length >= 32:
+                total = length + (32 if flags & 0x80000000 else 0)
+                if total <= end:
+                    return end - total
     return end
 
 
@@ -190,6 +201,7 @@ def _chunk_ranges(
     *,
     big_endian: bool,
     keep: Callable[[bytes], bool],
+    include_header: bool = False,
 ) -> list[ByteRange]:
     """Collect the payloads of the named chunks in a RIFF or IFF container.
 
@@ -207,8 +219,11 @@ def _chunk_ranges(
         name = header[:4]
         # A streamed file can carry a placeholder length; clamp rather than trust it.
         length = min(int.from_bytes(header[4:8], order), size - offset - 8)
-        if keep(name) and length > 0:
-            ranges.append((offset + 8, length))
+        if keep(name):
+            if include_header:
+                ranges.append((offset, 8 + length))
+            elif length > 0:
+                ranges.append((offset + 8, length))
         # Chunks are padded to an even boundary, and the pad byte is not payload.
         offset += 8 + length + (length % 2)
     return ranges
@@ -230,15 +245,17 @@ def _mp4_ranges(handle: BinaryIO, start: int, size: int) -> list[ByteRange]:
         length = int.from_bytes(header[:4], "big")
         name = header[4:8]
         payload = offset + 8
+        min_size = 8
         if length == 1:
             extended = handle.read(8)
             if len(extended) < 8:
                 break
             length = int.from_bytes(extended, "big")
             payload += 8
+            min_size = 16
         elif length == 0:
             length = size - offset
-        if length < 8 or offset + length > size:
+        if length < min_size or offset + length > size:
             break
         if name == b"mdat" and payload < offset + length:
             ranges.append((payload, offset + length - payload))

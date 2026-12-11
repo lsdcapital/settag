@@ -77,3 +77,12 @@ def test_contents_that_do_not_match_the_extension_are_noted_alone(tmp_path: Path
     # The header belongs to another format, so its rates are not reported as well.
     path = _wav(tmp_path / "track.aiff", rate=22_050)
     assert _notes(path) == ("contents read as WAVE, not AIFF",)
+
+
+def test_unknown_bitrate_zero_and_lossless_mp4_are_not_flagged_as_low_bitrate(
+    tmp_path: Path,
+) -> None:
+    fake_unknown = _header(MP4, bitrate=0, codec="mp4a", sample_rate=44_100, bits_per_sample=16)
+    fake_flac = _header(MP4, bitrate=120_000, codec="fLaC", sample_rate=44_100, bits_per_sample=16)
+    assert header_quality_notes(tmp_path / "a.m4a", fake_unknown) == ()
+    assert header_quality_notes(tmp_path / "b.m4a", fake_flac) == ()

@@ -7,15 +7,15 @@ help:
 	@echo "  make build        - Set up development environment (Python and site)"
 	@echo "  make update       - Bump Python packages, site packages, and pinned actions"
 	@echo "  make check        - Run all quality checks (lint, format, typecheck, test, site)"
-	@echo "  make check-site   - Typecheck and build the marketing site only"
+	@echo "  make check-site   - Lint, format-check, typecheck, build, and verify the site"
 	@echo "  make deploy       - Check the marketing site, then deploy it to Cloudflare"
-	@echo "  make fix          - Auto-fix issues (ruff check --fix, ruff format)"
-	@echo "  make format       - Format code with ruff"
-	@echo "  make lint         - Lint code with ruff"
-	@echo "  make typecheck    - Type check with ty"
+	@echo "  make fix          - Auto-fix Python and site lint/format issues"
+	@echo "  make format       - Format Python and site code"
+	@echo "  make lint         - Lint Python and site code"
+	@echo "  make typecheck    - Type check Python and site code"
 	@echo "  make test         - Run pytest"
 	@echo "  make release      - Check, bump, commit, tag, and publish the next patch release"
-	@echo "                      Use BUMP=minor or BUMP=major for larger releases"
+	@echo "                      Use BUMP=minor|major for larger releases, YES=1 to skip prompt"
 	@echo "  make clean        - Clean up cache files"
 	@echo "  make help         - Show this help message"
 
@@ -35,6 +35,10 @@ update:
 	pinact run --update
 
 check:
+	@echo "\n========================================================"
+	@echo "Checking lockfile..."
+	@echo "========================================================"
+	uv lock --check
 	@echo "\n========================================================"
 	@echo "Running lint..."
 	@echo "========================================================"
@@ -67,14 +71,13 @@ check-site:
 	cd site && pnpm format:check
 	cd site && pnpm typecheck
 	cd site && pnpm build
-	@test -f site/dist/client/index.html
-	@grep -aq "Audio never leaves the machine." site/dist/client/index.html
+	cd site && pnpm run verify:prerender
 
 # The site's deploy script reads the Cloudflare account and token from Doppler
 # settag/prod; see site/README.md for why it must not fall back to wrangler's
-# logged-in account. check-site first, so an empty prerender never ships.
+# logged-in account. check-site builds and verifies the prerendered output once.
 deploy: check-site
-	cd site && pnpm run deploy
+	cd site && pnpm run deploy:built
 
 format:
 	uv run ruff format .
@@ -92,6 +95,7 @@ lint:
 
 typecheck:
 	uv run ty check
+	cd site && pnpm typecheck
 
 test:
 	uv run pytest

@@ -108,7 +108,7 @@ def describe_evidence(plan: PlannedWrite | StoredEvidence) -> EvidenceReview:
             details.append("Catalog genre: " + ", ".join(genres))
         if supported and active:
             details.append("Supports keeping your existing genre.")
-        elif genres and plan.file_genre:
+        elif active and genres and plan.file_genre:
             details.append("Verified Beatport genres take priority over the existing file tag.")
         for source in catalog.get("sources", []):
             # Keep each release's labels beside its URL, especially for disagreements.

@@ -211,7 +211,7 @@ def test_identity_edit_invalidates_cached_match_or_miss(tmp_path, matched):
     )[path]
     assert restored.status == "stale"
     assert restored.reason == "catalog track identity changed"
-    with pytest.raises(Exception, match="changed"):
+    with pytest.raises(RuntimeError, match="changed"):
         preflight_plan((plan,))
     refreshed = loader((path,), lambda *_a: None, lambda: False).planned[0]
     assert "no verified match" in describe_evidence(refreshed).catalog_title

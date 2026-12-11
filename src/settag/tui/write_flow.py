@@ -117,22 +117,24 @@ class WriteFlow(SetTagAppCore):
             self._pending_write = ()
             self._update_status("Write cancelled; nothing changed")
             return
+        planned = self._pending_write
         self.busy = True
         self._update_status("Running final preflight…")
-        self._apply_pending_write()
+        self._apply_pending_write(planned)
 
     @work(thread=True, exclusive=True, group="write", exit_on_error=False)
-    def _apply_pending_write(self) -> None:
+    def _apply_pending_write(self, planned: tuple[PlannedWrite, ...]) -> None:
         recorder = BatchRecorder(self.journal) if self.journal is not None else None
         try:
-            prepared = preflight_plan(self._pending_write)
+            prepared = preflight_plan(planned)
             completed = apply_prepared(
                 prepared,
                 on_progress=self._write_progress_from_worker,
                 on_write=recorder,
             )
         except PartialWriteError as error:
-            written = self._pending_write[: error.completed]
+            written = planned[: error.completed]
+            self._flush_edit_saves()
             cleanup_error = self._discard_written(written)
             message = str(error)
             if cleanup_error is not None:
@@ -155,9 +157,11 @@ class WriteFlow(SetTagAppCore):
                 str(error),
             )
             return
-        cleanup_error = self._discard_written(self._pending_write)
+        self._flush_edit_saves()
+        cleanup_error = self._discard_written(planned)
         self.call_from_thread(
             self._write_complete,
+            planned,
             completed,
             cleanup_error,
             recorder.error if recorder is not None else None,
@@ -165,11 +169,11 @@ class WriteFlow(SetTagAppCore):
 
     def _write_complete(
         self,
+        written: tuple[PlannedWrite, ...],
         completed: int,
         cleanup_error: str | None,
         journal_error: str | None = None,
     ) -> None:
-        written = self._pending_write
         self._accept_written(written)
         self._written_count += completed
         self.busy = False

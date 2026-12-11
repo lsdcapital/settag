@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -35,10 +36,12 @@ def rank_predictions(
     labels: Iterable[str],
     scores: Iterable[float],
 ) -> list[Prediction]:
-    predictions = [
-        Prediction(label=label, score=float(score))
-        for label, score in zip(labels, scores, strict=True)
-    ]
+    predictions: list[Prediction] = []
+    for label, score in zip(labels, scores, strict=True):
+        numeric = float(score)
+        if not math.isfinite(numeric):
+            raise ValueError(f"Non-finite prediction score for {label!r}: {score!r}")
+        predictions.append(Prediction(label=label, score=numeric))
     return sorted(predictions, key=lambda item: (-item.score, item.label))
 
 
@@ -99,7 +102,6 @@ def library_cutoffs(evidence_rows: Iterable[Sequence[Prediction]]) -> dict[str, 
     library is too small to rank against.
     """
     rows = [{item.label: item.score for item in row} for row in evidence_rows if row]
-    # ui-count: tracks the library ranking is computed over
     covered = len(rows)
     if covered < MIN_LIBRARY_TRACKS:
         return {}
@@ -173,6 +175,11 @@ def sample_audio(
     straddles a join. Audio shorter than the requested window is returned as-is
     rather than padded: a short track is cheap already.
     """
+    if sample_rate <= 0:
+        raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+    if strategy not in AUDIO_SAMPLES:
+        choices = ", ".join(AUDIO_SAMPLES)
+        raise ValueError(f"unknown audio sample {strategy!r}; choose from {choices}")
     if strategy == "full":
         return audio
     patch = sample_rate * PATCH_SECONDS

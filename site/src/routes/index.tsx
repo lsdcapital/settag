@@ -25,31 +25,30 @@ function Home() {
             <span className="hero__title-step hero__title-step--decision">You decide.</span>
           </h1>
           <p className="hero__lead">
-            SetTag analyzes your tracks on your own machine: MAEST suggests genres, and optional
-            Discogs-EffNet models add mood and instrument evidence. Changes wait in a staging list.
-            You read the diff. You decide what lands.
+            SetTag analyzes your tracks on your own machine: MAEST suggests genres, and
+            Discogs-EffNet heads add mood, intensity, and optional instrument evidence. Changes wait
+            in a staging list. You read the diff. You decide what lands.
           </p>
 
           <figure className="product-shot">
-            <img
-              className="product-shot__wide"
-              src="/settag-review-wide.svg"
-              width="1726"
-              height="587"
-              alt=""
-              fetchPriority="high"
-            />
-            <img
-              className="product-shot__narrow"
-              src="/settag-review-narrow.svg"
-              width="628"
-              height="587"
-              alt=""
-              fetchPriority="high"
-            />
+            <picture>
+              <source
+                media="(max-width: 38rem)"
+                srcSet="/settag-review-narrow.svg"
+                width={628}
+                height={587}
+              />
+              <img
+                src="/settag-review-wide.svg"
+                width={1726}
+                height={587}
+                alt="SetTag terminal review screen showing synthetic demo tracks with staged genre changes, model evidence, and explicit write controls"
+                fetchPriority="high"
+              />
+            </picture>
             <figcaption>
-              Actual SetTag review screen with synthetic demo filenames · existing genres,
-              suggestions, and write plans
+              Actual SetTag review screen with synthetic demo filenames · staged genre changes,
+              model evidence, and write plans
             </figcaption>
           </figure>
 
@@ -114,7 +113,8 @@ function Home() {
                 Inference happens on your machine. Model files download once into{" "}
                 <code>~/.cache/settag/models</code> and are checked against pinned SHA-256 digests
                 before anything loads. Audio never leaves the machine. Enrichment sends only artist,
-                title, or ISRC to Beatport, and <code>--offline</code> turns that off.
+                title, ISRC, or a Beatport track ID to Beatport, and <code>--offline</code> turns
+                that off.
               </p>
             </div>
           </div>

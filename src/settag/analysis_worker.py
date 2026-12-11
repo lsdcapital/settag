@@ -7,7 +7,7 @@ from multiprocessing import get_context
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from time import monotonic
 from typing import Any, Protocol, cast
 
@@ -210,7 +210,7 @@ class SubprocessAnalysisLoader:
         self._closed = False
         # Set when close() stops a worker mid-track. The track did nothing wrong, so its
         # request fails as a plain worker error rather than a crash held against it.
-        self._stopping = False
+        self._stopping = Event()
 
     def __call__(
         self,
@@ -232,11 +232,13 @@ class SubprocessAnalysisLoader:
         cancelled = False
 
         with self._lock:
-            if self._closed:
+            if self._closed or self._stopping.is_set():
                 raise AnalysisWorkerError("Analyzer worker is closed")
             self._ensure_started()
 
             for index, path in enumerate(selected_paths, start=1):
+                if self._stopping.is_set():
+                    raise AnalysisWorkerError("Analyzer worker was stopped while SetTag closed")
                 if should_cancel():
                     cancelled = True
                     break
@@ -269,13 +271,21 @@ class SubprocessAnalysisLoader:
         # An analysis in flight holds the lock until the worker answers, and a worker stuck
         # on one track never does. Stopping it makes that request fail and let go, so
         # quitting mid-analysis cannot hang here.
+        self._stopping.set()
         if not self._lock.acquire(timeout=self._shutdown_timeout):
             process = self._process
-            self._stopping = True
             if process is not None:
                 with suppress(ValueError, OSError):
                     process.terminate()
-            self._lock.acquire()
+            grace = max(self._shutdown_timeout, 1.0)
+            if not self._lock.acquire(timeout=grace):
+                process = self._process
+                if process is not None:
+                    with suppress(ValueError, OSError):
+                        process.kill()
+                self._lock.acquire(timeout=grace)
+                if not self._lock.locked():
+                    return
         try:
             self._close_locked()
         finally:
@@ -298,11 +308,25 @@ class SubprocessAnalysisLoader:
 
         if process is None:
             return
-        process.join(self._shutdown_timeout)
+        self._stop_process(process, terminate_first=False)
+
+    def _stop_process(self, process: BaseProcess, *, terminate_first: bool) -> None:
+        grace = max(self._shutdown_timeout, 0.5)
+        if terminate_first and process.is_alive():
+            with suppress(ValueError, OSError):
+                process.terminate()
+        process.join(grace)
         if process.is_alive():
-            process.terminate()
-            process.join()
-        process.close()
+            with suppress(ValueError, OSError):
+                process.terminate()
+            process.join(grace)
+        if process.is_alive():
+            with suppress(ValueError, OSError):
+                process.kill()
+            process.join(grace)
+        if not process.is_alive():
+            with suppress(ValueError, OSError):
+                process.close()
 
     def __enter__(self) -> SubprocessAnalysisLoader:
         return self
@@ -311,6 +335,8 @@ class SubprocessAnalysisLoader:
         self.close()
 
     def _ensure_started(self) -> None:
+        if self._stopping.is_set() or self._closed:
+            raise AnalysisWorkerError("Analyzer worker is closed")
         if self._process is not None:
             if self._process.is_alive():
                 return
@@ -351,6 +377,7 @@ class SubprocessAnalysisLoader:
         assert connection is not None
         assert process is not None
 
+        budget = self._timeout_for(path)
         try:
             connection.send(
                 _AnalyzeRequest(
@@ -363,24 +390,33 @@ class SubprocessAnalysisLoader:
         except (BrokenPipeError, EOFError, OSError) as error:
             self._raise_worker_failure(process, error)
 
-        budget = self._timeout_for(path)
+        received = False
         deadline = monotonic() + budget
-        while True:
-            try:
-                if connection.poll(self._poll_interval):
-                    response = connection.recv()
-                    break
-            except (BrokenPipeError, EOFError, OSError) as error:
-                self._raise_worker_failure(process, error)
-            if not process.is_alive():
-                self._raise_worker_failure(process)
-            if monotonic() > deadline:
-                # The next request starts a fresh worker, so one hung file costs the run
-                # its budget and a model reload, not the rest of the batch.
+        try:
+            while True:
+                if self._stopping.is_set():
+                    self._discard_worker(terminate=True)
+                    raise AnalysisWorkerError("Analyzer worker was stopped while SetTag closed")
+                try:
+                    if connection.poll(self._poll_interval):
+                        response = connection.recv()
+                        received = True
+                        break
+                except (BrokenPipeError, EOFError, OSError) as error:
+                    self._raise_worker_failure(process, error)
+                if not process.is_alive():
+                    self._raise_worker_failure(process)
+                if monotonic() > deadline:
+                    # The next request starts a fresh worker, so one hung file costs the run
+                    # its budget and a model reload, not the rest of the batch.
+                    self._discard_worker(terminate=True)
+                    raise AnalysisTimedOut(
+                        f"Analysis took longer than {budget:.0f}s on this file and was stopped"
+                    )
+        except BaseException:
+            if not received and self._process is process:
                 self._discard_worker(terminate=True)
-                raise AnalysisTimedOut(
-                    f"Analysis took longer than {budget:.0f}s on this file and was stopped"
-                )
+            raise
 
         if not isinstance(response, (_AnalysisResult, _AnalysisError)):
             raise AnalysisWorkerError(
@@ -399,7 +435,7 @@ class SubprocessAnalysisLoader:
         process.join(self._shutdown_timeout)
         exit_code = process.exitcode
         self._discard_worker(terminate=process.is_alive())
-        if self._stopping:
+        if self._stopping.is_set():
             raise AnalysisWorkerError("Analyzer worker was stopped while SetTag closed")
         detail = f": {error}" if error is not None else ""
         raise AnalysisWorkerCrashed(
@@ -415,7 +451,4 @@ class SubprocessAnalysisLoader:
             connection.close()
         if process is None:
             return
-        if terminate and process.is_alive():
-            process.terminate()
-        process.join()
-        process.close()
+        self._stop_process(process, terminate_first=terminate)

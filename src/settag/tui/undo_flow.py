@@ -26,10 +26,12 @@ class UndoFlow(SetTagAppCore):
         if self.busy:
             return
         if self.analysis_running:
-            self.notify(
-                "Analysis is still running. Press Esc to stop it before undoing a write.",
-                severity="warning",
+            hint = (
+                "Return to the library (Esc) and press Esc again to stop it before undoing a write."
+                if self.phase == "review"
+                else "Press Esc to stop it before undoing a write."
             )
+            self.notify(f"Analysis is still running. {hint}", severity="warning")
             return
         if self.journal is None:
             self.notify(
@@ -124,16 +126,18 @@ class UndoFlow(SetTagAppCore):
             self._pending_undo_batch = None
             self._update_status("Undo cancelled; nothing changed")
             return
+        entries = self._pending_undo
+        batch_id = self._pending_undo_batch
         self.busy = True
         self._update_status("Restoring the previous metadata…")
-        self._apply_pending_undo()
+        self._apply_pending_undo(entries, batch_id)
 
     @work(thread=True, exclusive=True, group="undo", exit_on_error=False)
-    def _apply_pending_undo(self) -> None:
-        entries = self._pending_undo
+    def _apply_pending_undo(self, entries: tuple[WriteRecord, ...], batch_id: str | None) -> None:
         try:
             restored = apply_undo(entries, on_progress=self._undo_progress_from_worker)
         except PartialWriteError as error:
+            self._flush_edit_saves()
             self._discard_restored(entries[: error.completed])
             self.call_from_thread(
                 self._undo_partly_failed,
@@ -144,9 +148,9 @@ class UndoFlow(SetTagAppCore):
         except Exception as error:
             self.call_from_thread(self._undo_failed, "Undo failed", str(error))
             return
-        if self.journal is not None and self._pending_undo_batch is not None:
+        if self.journal is not None and batch_id is not None:
             try:
-                self.journal.mark_reverted(self._pending_undo_batch)
+                self.journal.mark_reverted(batch_id)
             except JournalError as error:
                 # The files are already restored, so this is not a failure of the undo. Say so
                 # rather than swallowing it: the batch will still look undoable in the list,
@@ -156,6 +160,7 @@ class UndoFlow(SetTagAppCore):
                     f"Files restored, but the journal could not be updated: {error}",
                     severity="warning",
                 )
+        self._flush_edit_saves()
         self._discard_restored(entries)
         self.call_from_thread(self._undo_complete, restored, entries)
 
@@ -179,6 +184,7 @@ class UndoFlow(SetTagAppCore):
 
     def _undo_complete(self, restored: int, entries: Sequence[WriteRecord]) -> None:
         cleared = self._accept_reverted(entries)
+        self._rank_library()
         self.busy = False
         self._pending_undo = ()
         self._pending_undo_batch = None
@@ -201,6 +207,7 @@ class UndoFlow(SetTagAppCore):
 
     def _undo_partly_failed(self, message: str, restored: Sequence[WriteRecord]) -> None:
         self._accept_reverted(restored)
+        self._rank_library()
         self._show_library()
         self._undo_failed("Undo stopped", message)
 

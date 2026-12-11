@@ -94,6 +94,7 @@ def main() -> int:
             break
     rows: list[dict[str, Any]] = []
     levels: list[np.ndarray] = []
+    completed_sources = 0
     with tempfile.TemporaryDirectory() as tmp:
         for index, source in enumerate(sources, 1):
             work = Path(tmp) / str(index)
@@ -101,43 +102,57 @@ def main() -> int:
             source_wav = work / "source.wav"
             try:
                 excerpt(source, source_wav)
-            except subprocess.CalledProcessError as error:
-                print(f"skip {source.name}: {error.stderr!r}", flush=True)
+                source_rows: list[dict[str, Any]] = []
+                source_levels: list[np.ndarray] = []
+                for name, (expected, steps) in VARIANTS.items():
+                    built = build(source_wav, name, steps, work)
+                    facts = header_facts(built)
+                    source_levels.append(band_levels(built, facts["sample_rate"]))
+                    cliff = find_cliff(source_levels[-1])
+                    status, reasons = verdict(facts, cliff)
+                    source_rows.append(
+                        {
+                            "source": str(source),
+                            "variant": name,
+                            "expected": expected,
+                            "status": status,
+                            "facts": facts,
+                            "cliff": cliff,
+                            "reasons": reasons,
+                        }
+                    )
+            except (subprocess.CalledProcessError, OSError, ValueError, RuntimeError) as error:
+                print(f"skip {source.name}: {error}", flush=True)
                 continue
-            for name, (expected, steps) in VARIANTS.items():
-                built = build(source_wav, name, steps, work)
-                facts = header_facts(built)
-                levels.append(band_levels(built, facts["sample_rate"]))
-                cliff = find_cliff(levels[-1])
-                status, reasons = verdict(facts, cliff)
-                rows.append(
-                    {
-                        "source": str(source),
-                        "variant": name,
-                        "expected": expected,
-                        "status": status,
-                        "facts": facts,
-                        "cliff": cliff,
-                        "reasons": reasons,
-                    }
-                )
+            rows.extend(source_rows)
+            levels.extend(source_levels)
+            completed_sources += 1
             print(f"{index}/{len(sources)} · {source.name}", flush=True)
+    if not rows:
+        print("No lossless tracks could be validated.", flush=True)
+        return 1
     by_variant: dict[str, Counter[str]] = {}
     for row in rows:
         by_variant.setdefault(row["variant"], Counter())[row["status"]] += 1
     clean = [r for r in rows if r["expected"] == "ok"]
     fake = [r for r in rows if r["expected"] == "suspect"]
     summary = {
-        "sources": len(sources),
-        "false_positive_rate": round(sum(r["status"] != "ok" for r in clean) / len(clean), 3),
-        "detection_rate": round(sum(r["status"] == "suspect" for r in fake) / len(fake), 3),
+        "discovered_sources": len(sources),
+        "sources": completed_sources,
+        "false_positive_rate": round(sum(r["status"] != "ok" for r in clean) / len(clean), 3)
+        if clean
+        else None,
+        "detection_rate": round(sum(r["status"] == "suspect" for r in fake) / len(fake), 3)
+        if fake
+        else None,
         "by_variant": {k: dict(v) for k, v in by_variant.items()},
     }
     args.output.mkdir(parents=True, exist_ok=True)
     # Saved so thresholds can be retuned without re-encoding: row i is levels[i].
     np.save(args.output / "levels.npy", np.stack(levels))
     (args.output / "validate.json").write_text(
-        json.dumps({**summary, "rows": rows}, ensure_ascii=False, indent=2) + "\n"
+        json.dumps({**summary, "rows": rows}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
     )
     print(json.dumps(summary, indent=2))
     return 0

@@ -185,6 +185,8 @@ def stage_file_genre(
     ``None`` preserves the original file genre. An empty tuple explicitly
     removes it. Staging the original value collapses back to no edit.
     """
+    if genres is not None and any(not value or not value.strip() for value in genres):
+        raise ValueError("File genre values cannot be empty")
     target = None if genres is None or genres == item.file_genre else genres
     return replace(item, target_file_genre=target, genre_edit_source=source)
 
@@ -338,9 +340,10 @@ def load_plan(path: Path) -> list[PlannedWrite]:
             record,
             location=f"{resolved}:{line_number}",
         )
-        if item.path in seen_paths:
+        resolved_item_path = item.path.resolve()
+        if resolved_item_path in seen_paths:
             raise PlanError(f"{resolved}:{line_number}: duplicate path {item.path}")
-        seen_paths.add(item.path)
+        seen_paths.add(resolved_item_path)
         planned.append(item)
 
     if not planned:

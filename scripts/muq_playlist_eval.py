@@ -88,25 +88,27 @@ def playlist_scores(candidates, context, sequences, held_out):
 
 
 def average(rows):
-    return {
-        field: float(np.mean([row[field] for row in rows if row[field] is not None]))
-        for field in rows[0]
-    }
+    averaged = {}
+    for field in rows[0]:
+        values = [row[field] for row in rows if row[field] is not None]
+        averaged[field] = float(np.mean(values)) if values else None
+    return averaged
 
 
 def run(directory):
-    manifest = json.loads((directory / "manifest.json").read_text())
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     tracks = {track["id"]: track for track in manifest["tracks"]}
     ids = list(tracks)
     positions = {track: index for index, track in enumerate(ids)}
-    playlists = json.loads((directory / "playlists.json").read_text())
+    playlists = json.loads((directory / "playlists.json").read_text(encoding="utf-8"))
     sequences = {
         name: [entry["id"] for entry in entries] for name, entries in playlists["playlists"].items()
     }
     arrays = {}
     for model in ("effnet", "muq"):
         rows = [
-            json.loads(line) for line in (directory / f"{model}.jsonl").read_text().splitlines()
+            json.loads(line)
+            for line in (directory / f"{model}.jsonl").read_text(encoding="utf-8").splitlines()
         ]
         by_id = {row["id"]: row for row in rows}
         if len(rows) != len(ids) or set(by_id) != set(ids):
@@ -136,7 +138,7 @@ def run(directory):
             scores["bpm-only"] = np.array(
                 [
                     -abs(tracks[tid]["bpm"] - tempo)
-                    if tempo is not None and tracks[tid].get("bpm")
+                    if tempo is not None and (tracks[tid].get("bpm") or 0) > 0
                     else -1e9
                     for tid in candidates
                 ]
@@ -182,10 +184,14 @@ def run(directory):
                 },
             }
         )
+    if not folds:
+        raise ValueError("No held-out playlists were configured")
+    held_out_count = len(folds)
+    other_playlists = max(0, len(sequences) - 1)
     result = {
         "scope": "Retrospective curated-playlist recovery; no historic availability claim",
         "candidate_tracks": len(ids),
-        "held_out_playlists": len(folds),
+        "held_out_playlists": held_out_count,
         "queries": len(details),
         "exact_next_queries": sum(row["actual_next"] is not None for row in details),
         "macro": {
@@ -199,33 +205,40 @@ def run(directory):
             "Other playlists may have been curated later. This is not time-causal replay.",
             "Missing files are excluded; queries with a missing recent-context track are skipped.",
             "Non-selected tracks are unlabelled alternatives, not proven bad recommendations.",
-            "Prefixes are correlated. Macro averages weight each of four sets equally.",
+            (
+                f"Prefixes are correlated. Macro averages weight each of "
+                f"{held_out_count} sets equally."
+            ),
             "No tuning on held-out results. Rank-fusion constant is fixed at 60.",
             "Saved order may differ from performed order. Crowd response is not observed.",
         ],
     }
-    with (directory / "playlist-results.json").open("x") as handle:
+    with (directory / "playlist-results.json").open("x", encoding="utf-8") as handle:
         json.dump(result, handle, indent=2, allow_nan=False)
         handle.write("\n")
     lines = [
         "# Playlist-based MuQ comparison",
         "",
-        f"{len(ids)} curated tracks; four held-out sets; {len(details)} continuation queries.",
+        (
+            f"{len(ids)} curated tracks; {held_out_count} held-out sets; "
+            f"{len(details)} continuation queries."
+        ),
         "Use the last three saved entries to rank tracks not already in the playlist prefix.",
         (
             "Success means retrieving tracks you selected later in the held-out set. "
             "It does not imply other suggestions are bad."
         ),
         "",
-        "## Equal-weight average across the four sets",
+        f"## Equal-weight average across the {held_out_count} sets",
         "",
         "| Method | Later choices in top 5 | Recall@5 | NDCG@5 | Exact next in top 5 |",
         "| --- | ---: | ---: | ---: | ---: |",
     ]
     for name, values in result["macro"].items():
+        next_hit = f"{values['next_hit_at5']:.1%}" if values["next_hit_at5"] is not None else "—"
         lines.append(
             f"| {name} | {values['later_choices_in_top5']:.2f} | {values['recall_at5']:.1%} "
-            f"| {values['ndcg_at5']:.3f} | {values['next_hit_at5']:.1%} |"
+            f"| {values['ndcg_at5']:.3f} | {next_hit} |"
         )
     lines.extend(
         [
@@ -261,7 +274,8 @@ def run(directory):
             "",
             (
                 "The playlist-only baseline prioritizes co-membership with context tracks "
-                "in the other five curated playlists, then frequency across those playlists. "
+                f"in the other {other_playlists} curated playlists, then frequency across those "
+                "playlists. "
                 "The BPM baseline ranks by absolute distance from the median context BPM. "
                 "Audio models rank by mean cosine similarity to the same three tracks. "
                 "Combined methods use equal reciprocal-rank fusion with constant 60."

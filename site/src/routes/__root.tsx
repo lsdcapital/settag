@@ -5,7 +5,7 @@ import appCss from "../styles.css?url";
 const TITLE = "SetTag — analysis-first music tagging for DJ libraries";
 
 const DESCRIPTION =
-  "SetTag analyzes DJ music libraries with Essentia on your own machine, proposes genre, mood, and instrument tags, and stages every change for review before writing.";
+  "SetTag analyzes DJ music libraries with Essentia on your own machine, proposes genre, mood, intensity, and optional instrument evidence alongside Beatport checks, and stages every change for review before writing.";
 
 const FONT_BASE = "https://fonts.googleapis.com/css2";
 const FONTS = `${FONT_BASE}?family=Archivo:wdth,wght@62..125,100..900&family=IBM+Plex+Mono:wght@400;500&display=swap`;
@@ -26,6 +26,7 @@ export const Route = createRootRoute({
     ],
     links: [
       { rel: "canonical", href: "https://settag.dev/" },
+      { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" },
       { rel: "preconnect", href: "https://fonts.googleapis.com" },
       { rel: "preconnect", href: "https://fonts.gstatic.com", crossOrigin: "anonymous" },
       { rel: "stylesheet", href: FONTS },

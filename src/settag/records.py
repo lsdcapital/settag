@@ -106,7 +106,9 @@ def orphaned_tasks(
     return tuple(
         task
         for task in TASK_ORDER
-        if task not in provenance and task not in checked and owned.get(TASK_FIELDS[task][0])
+        if task not in provenance
+        and task not in checked
+        and (owned.get(TASK_FIELDS[task][0]) or owned.get(TASK_FIELDS[task][1]))
     )
 
 
@@ -162,8 +164,13 @@ def configs_match_for_task(
         return False
     recorded_tasks = recorded_evidence.get("tasks")
     expected_tasks = expected_evidence.get("tasks")
-    recorded_settings = {key: value for key, value in recorded_evidence.items() if key != "tasks"}
-    expected_settings = {key: value for key, value in expected_evidence.items() if key != "tasks"}
+    ignored = {"tasks"} if task == "genre" else {"tasks", "genre_sample"}
+    recorded_settings = {
+        key: value for key, value in recorded_evidence.items() if key not in ignored
+    }
+    expected_settings = {
+        key: value for key, value in expected_evidence.items() if key not in ignored
+    }
     return (
         recorded_settings == expected_settings
         and isinstance(recorded_tasks, list)

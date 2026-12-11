@@ -166,3 +166,33 @@ def test_an_unchanged_model_file_is_hashed_once(tmp_path: Path, monkeypatch) -> 
     path.write_bytes(b"changed model!")
     assert missing_files(tmp_path, spec) == [spec.files[0]]
     assert hashed == [path, path]
+
+
+def test_download_task_models_accepts_exhaustible_iterable(tmp_path: Path, monkeypatch) -> None:
+    content = b"pinned model"
+    digest = hashlib.sha256(content).hexdigest()
+    spec = ModelSpec(
+        id="example/model/v1",
+        license="test license",
+        vocabulary="example-taxonomy",
+        embedding_output="embedding",
+        classifier_input="input",
+        classifier_output="output",
+        sample_rate=16_000,
+        files=(
+            ModelFile(
+                role="embedding",
+                filename="model.pb",
+                url="https://models.example/model.pb",
+                sha256=digest,
+            ),
+        ),
+    )
+    monkeypatch.setattr("settag.model_store.MODEL_SPECS_BY_TASK", {"genre": spec})
+
+    manifest = download_task_models(
+        tmp_path,
+        (task for task in ("genre",)),
+        urlopen=lambda _url: BytesIO(content),
+    )
+    assert "genre" in cast(dict[str, object], manifest["tasks"])
