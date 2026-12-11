@@ -155,9 +155,9 @@ def infer(args):
         }
     else:
         # Experiment-only dependencies, installed into the run environment, not the project.
-        import torch  # ty: ignore[unresolved-import]
-        from huggingface_hub import snapshot_download  # ty: ignore[unresolved-import]
-        from muq import MuQ  # ty: ignore[unresolved-import]
+        import torch  # ty: ignore[import-not-found]
+        from huggingface_hub import snapshot_download  # ty: ignore[import-not-found]
+        from muq import MuQ  # ty: ignore[import-not-found]
 
         torch.set_num_threads(4)
         torch.manual_seed(20260909)

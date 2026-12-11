@@ -54,9 +54,8 @@ def header_quality_notes(path: Path, audio: Any) -> tuple[str, ...]:
         variable = info.bitrate_mode in {BitrateMode.VBR, BitrateMode.ABR}
         if kbps < (MIN_VBR_KBPS if variable else MIN_CBR_KBPS):
             notes.append(f"low bitrate ({kbps} kbps{' average' if variable else ''})")
-    elif isinstance(audio, MP4) and getattr(info, "codec", "") != "alac":
-        if kbps < MIN_VBR_KBPS:
-            notes.append(f"low bitrate ({kbps} kbps average)")
+    elif isinstance(audio, MP4) and getattr(info, "codec", "") != "alac" and kbps < MIN_VBR_KBPS:
+        notes.append(f"low bitrate ({kbps} kbps average)")
 
     sample_rate = getattr(info, "sample_rate", 0) or 0
     if sample_rate and sample_rate < MIN_SAMPLE_RATE:
