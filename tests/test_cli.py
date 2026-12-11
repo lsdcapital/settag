@@ -1217,7 +1217,8 @@ def test_batch_apply_aborts_all_writes_when_any_source_is_stale(
         lambda _model_dir, **_options: FakeAnalyzer(),
     )
 
-    assert main(["analyze", str(tmp_path), "--plan", str(plan_path)]) == 0
+    # Only genre is faked: the default mood tasks would need real models on disk.
+    assert main(["analyze", str(tmp_path), "--tasks", "genre", "--plan", str(plan_path)]) == 0
     capsys.readouterr()
     _add_genre(second, "Changed elsewhere")
 

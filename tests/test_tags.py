@@ -898,6 +898,9 @@ def test_a_write_keeps_the_original_creation_date(tmp_path: Path) -> None:
     That is what the copy alone produces: `copy2` gives the candidate the original's
     modification time, which pulls a later creation date back to it.
     """
+    # The skipif above is invisible to ty, which checks this on Linux too, where
+    # `st_birthtime` does not exist. This assert narrows the platform for it.
+    assert sys.platform == "darwin"
     path = _copy_fixture("tagged.flac", tmp_path)
     # Moving the modification time before the creation date moves the creation date too,
     # so set the creation date first and then a later modification time.
