@@ -245,6 +245,7 @@ function Home() {
         <a href={REPO}>Source</a>
         <a href={`${REPO}#run-the-app`}>Usage guide</a>
         <a href={`${REPO}/issues`}>Issues</a>
+        <a href="mailto:hello@lsd.capital">hello@lsd.capital</a>
         <a href="https://pypi.org/project/settag/">PyPI</a>
         <a href={`${REPO}/blob/main/LICENSE`}>AGPL-3.0-only</a>
       </footer>
