@@ -61,7 +61,7 @@ dev = [
   "pytest>=8,<10",
   "ruff>=0.16,<1",
   "tomli>=2",
-  "ty>=0.0.18,<1.5",
+  "ty>=0.0.18,<1.6",
 ]
 
 # Single-sourced from the package, because __version__ is written into the
